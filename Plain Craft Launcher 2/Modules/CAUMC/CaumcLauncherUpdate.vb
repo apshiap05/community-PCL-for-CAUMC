@@ -282,7 +282,7 @@ Public Module CaumcLauncherUpdate
             File.Copy(CStr(Value("archive")), Package)
             Dim Self = Process.GetCurrentProcess()
             Dim Tx As New LauncherUpdateTransaction With {.Target = PathExe, .Package = Package, .Version = CStr(Value("version")),
-                .Sha256 = LauncherUpdates.Hash(Package), .ParentId = Self.Id, .ParentStarted = Self.StartTime.ToUniversalTime().Ticks}
+                .Sha256 = LauncherUpdates.Hash(Package), .ParentId = Self.Id, .ParentStarted = Self.StartTime.ToUniversalTime().Ticks, .UseVersionedFileName = True}
             Dim Transaction = Path.Combine(Root, "transaction.json")
             Tx.Validate(Transaction) : Tx.Save(Transaction)
             Dim Helper = Path.Combine(Root, "updater.exe")
@@ -396,6 +396,13 @@ Public Module CaumcLauncherUpdate
         Try
             Dim Tx = LauncherUpdateTransaction.Read(Transaction)
             If Tx.Status = "succeeded" Then
+                PathExe = LauncherUpdateTransaction.CompleteInstalledUpdate(Transaction, PathExe)
+                Try
+                    LauncherShortcuts.Update(Tx.Target, PathExe, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory))
+                Catch ex As Exception
+                    Logger.Warn(ex, "更新桌面快捷方式失败")
+                    RunInUi(Sub() Hint("启动器已更新，桌面快捷方式创建失败：" & ex.Message, HintType.Red))
+                End Try
                 ClearReadyPackage()
                 RunInUi(Sub() Hint("已更新至 " & LauncherUpdates.Display(Tx.Version), HintType.Green))
             ElseIf Tx.Status = "rolledback" OrElse Tx.Status = "failed" Then

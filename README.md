@@ -27,7 +27,7 @@ cd community-PCL-for-CAUMC
 ./build.ps1 -RunTests
 ```
 
-产物：`dist/PCL for CAUMC.exe`。CurseForge 凭据从 `PCL_BUILD_CF_API_KEY` 或本机 `.build/curseforge-api-key.txt` 注入。
+产物：`dist/PCL-for-CAUMC-版本号.exe`。微软 Client ID 从 `PCL_BUILD_MS_CLIENT_ID` 或本机 `.build/microsoft-client-id.txt` 注入；CurseForge 凭据从 `PCL_BUILD_CF_API_KEY` 或本机 `.build/curseforge-api-key.txt` 注入。
 
 发布更新：在[启动器页面](https://doc.caumc.cn/?post=7)上传 EXE，链接文字写为 `PCL-for-CAUMC-版本号.exe`，与程序版本一致；启动器选择最高正式版。
 

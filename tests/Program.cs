@@ -12,10 +12,10 @@ internal static class Program {
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(html) };
         response.Headers.ETag = new(etag); return response;
     }
-    private static async Task Run(string fixture) {
+    private static async Task Run(string fixture, string launcher) {
         await TaskRecoveryTests.Run();
         await CurseForgeAccessTests.Run();
-        await LauncherUpdateTests.Run();
+        await LauncherUpdateTests.Run(launcher);
         RunImportChecks();
         RunPackIdentityChecks();
         await RunPackUpdateChecks();
@@ -112,7 +112,12 @@ internal static class Program {
     }
     public static int Main(string[] args) {
         try {
-            Run(args.Length > 0 ? args[0] : "").GetAwaiter().GetResult();
+            if (args.Length == 4 && args[0] == "--finish-launcher-update") {
+                var installed = LauncherUpdateTransaction.CompleteInstalledUpdate(args[1], args[2]);
+                LauncherShortcuts.Update(LauncherUpdateTransaction.Read(args[1]).Target, installed, args[3]);
+                return 0;
+            }
+            Run(args.Length > 0 ? args[0] : "", args.Length > 1 ? args[1] : "").GetAwaiter().GetResult();
             if (args.Contains("--live")) {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
                 string folder = Path.Combine(Path.GetTempPath(), "CAUMC-live-" + Guid.NewGuid().ToString("N"));

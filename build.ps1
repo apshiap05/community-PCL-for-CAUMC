@@ -4,10 +4,12 @@ param(
     [switch]$PortableMSBuild,
     [switch]$RunTests,
     [string]$MicrosoftClientId = $env:PCL_BUILD_MS_CLIENT_ID,
+    [string]$MicrosoftClientIdFile,
     [string]$CurseForgeKeyFile
 )
 $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
+. (Join-Path $sourceRoot 'tools/release-file-name.ps1')
 if (-not $CurseForgeKeyFile) { $CurseForgeKeyFile = Join-Path $sourceRoot '.build/curseforge-api-key.txt' }
 $cfKey = $env:PCL_BUILD_CF_API_KEY
 if (-not $cfKey -and (Test-Path -LiteralPath $CurseForgeKeyFile)) { $cfKey = [IO.File]::ReadAllText($CurseForgeKeyFile).Trim() }
@@ -27,10 +29,10 @@ if ($cfKey) {
 $cfKey = $null
 & (Join-Path $sourceRoot 'tools/compile-glass-shader.ps1') -SourceRoot $sourceRoot
 if (-not $PSBoundParameters.ContainsKey('MicrosoftClientId') -and [string]::IsNullOrWhiteSpace($MicrosoftClientId)) {
-    [xml]$publicConfiguration = Get-Content -LiteralPath (Join-Path $sourceRoot 'tools/CaumcPublicConfiguration.props') -Raw
-    $MicrosoftClientId = [string]$publicConfiguration.Project.PropertyGroup.CaumcDefaultMicrosoftClientId
+    if (-not $MicrosoftClientIdFile) { $MicrosoftClientIdFile = Join-Path $sourceRoot '.build/microsoft-client-id.txt' }
+    if (Test-Path -LiteralPath $MicrosoftClientIdFile) { $MicrosoftClientId = [IO.File]::ReadAllText($MicrosoftClientIdFile).Trim() }
 }
-$MicrosoftClientId = $MicrosoftClientId.Trim()
+$MicrosoftClientId = ([string]$MicrosoftClientId).Trim()
 if ($MicrosoftClientId -and $MicrosoftClientId -notmatch '^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16})$') {
     throw 'MicrosoftClientId 必须是微软应用的公开 Client ID（GUID 或 16 位十六进制），不能填 Client Secret。'
 }
@@ -68,11 +70,12 @@ if ($PortableMSBuild) {
 if ($LASTEXITCODE) { throw 'WPF 主程序构建失败' }
 $dist = Join-Path $sourceRoot 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'Plain Craft Launcher 2/bin/Plain Craft Launcher 2.exe') -Destination (Join-Path $dist 'PCL for CAUMC.exe') -Force
+$releaseExe = Join-Path $dist (Get-CaumcReleaseFileName $sourceRoot)
+Copy-Item -LiteralPath (Join-Path $sourceRoot 'Plain Craft Launcher 2/bin/Plain Craft Launcher 2.exe') -Destination $releaseExe -Force
 if ($RunTests) {
     & dotnet build (Join-Path $sourceRoot 'tests/CAUMC.Tests.csproj') -c Release -v:minimal
     if ($LASTEXITCODE) { throw '测试工程构建失败' }
-    & (Join-Path $sourceRoot 'tests/bin/Release/net48/CAUMC.Tests.exe') (Join-Path $sourceRoot 'tests/fixtures/homepage.html')
+    & (Join-Path $sourceRoot 'tests/bin/Release/net48/CAUMC.Tests.exe') (Join-Path $sourceRoot 'tests/fixtures/homepage.html') $releaseExe
     if ($LASTEXITCODE) { throw '文章测试失败' }
 }
-Get-FileHash -LiteralPath (Join-Path $dist 'PCL for CAUMC.exe') -Algorithm SHA256
+Get-FileHash -LiteralPath $releaseExe -Algorithm SHA256

@@ -130,12 +130,15 @@ public static class JavaUtils {
 
     #region 搜索
 
+    public static string RuntimeDirectory => Paths.Base + @".minecraft\runtime\";
+
     /// <summary>
     /// 存在完整 Java 的文件夹列表。
     /// </summary>
     internal static readonly Lazy<List<string>> CandidateFolders = new(() => {
         List<string> folders = [
-            Paths.Base + @"CAUMC\.minecraft\runtime\", // CAUMC 自动下载 Java 的独立目录
+            RuntimeDirectory,
+            Paths.Base + @"CAUMC\.minecraft\runtime\", // 兼容旧版独立目录
             Paths.AppData + @".minecraft\runtime\", // 保留已安装 Java 的发现能力
             Paths.AppData + @".hmcl\java\",
             Paths.AppData + @"ATLauncher\runtimes\minecraft\",
@@ -203,7 +206,8 @@ public static class JavaUtils {
                         string targetFolder = PathUtils.AddSlashSuffix(PathUtils.ForCompare(PathUtils.RemoveLastPart(file)));
                         // 判断文件夹是否包含重解析点（例如符号链接）
                         static bool HasReparsePoint(FileSystemInfo info) {
-                            if (PathUtils.IsParentOf(Paths.AppData + @".minecraft\runtime\", info.FullName)) return false; // 不筛查 PCL 的下载路径（#8928）
+                            if (PathUtils.IsParentOf(RuntimeDirectory, info.FullName) ||
+                                PathUtils.IsParentOf(Paths.AppData + @".minecraft\runtime\", info.FullName)) return false; // PCL 管理的运行时（#8928）
                             do {
                                 if (info.Attributes.HasFlagF(FileAttributes.ReparsePoint)) return true;
                                 info = info is FileInfo fileInfo ? fileInfo.Directory : ((DirectoryInfo) info).Parent;

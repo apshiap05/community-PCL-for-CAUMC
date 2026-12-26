@@ -411,7 +411,7 @@ Public Module ModJava
 
                         '确定要下载的目标 Java
                         Dim JavaToDownload As JavaDownloadInfo = Components.FirstOrDefault(
-                            Function(Comp) Comp.Java("version")("name").ToString = RecommendedComponent, '优先选择指定的 Component
+                            Function(Comp) Comp.ComponentName = RecommendedComponent AndAlso Range.Contains(Comp.JavaVersion),
                             Function(Comp) Range.Contains(Comp.JavaVersion))
                         If JavaToDownload Is Nothing Then
                             Logger.Warn($"Mojang 提供的 Java 列表中没有合适的 Java，无法自动下载")
@@ -548,7 +548,7 @@ NoForcedJava:
         Dim Address As String = Target.Java("manifest")("url")
         Logger.Info($"准备下载 Java {Target.Java("version")("name")}（{Target.ComponentName}）：{Address}")
         Dim ListFileStr As String = NetRequestByLoader(DlSourceOrder({Address}, {Address.Replace("piston-meta.mojang.com", "bmclapi2.bangbang93.com")}), IsJson:=True)
-        Dim BaseDir As String = $"{CaumcGameDirectory}runtime\{Target.ComponentName}\"
+        Dim BaseDir As String = $"{JavaUtils.RuntimeDirectory}{Target.ComponentName}\"
         Dim FilesToDownload As New List(Of NetFile)
         For Each File As JProperty In CType(ListFileStr.DeserializeJson(), JObject)("files")
             If CType(File.Value, JObject)("downloads")?("raw") Is Nothing Then Continue For
