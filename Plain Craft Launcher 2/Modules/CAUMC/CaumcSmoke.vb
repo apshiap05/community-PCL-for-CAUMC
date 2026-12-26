@@ -17,6 +17,20 @@ Public Module CaumcSmoke
                 Return 0
             End If
             RunCredentialConfigurationTests(Results)
+            If File.Exists(Paths.Base & "java-runtime-test") Then
+                McFolderSelected = CaumcGameDirectory
+                Dim Instance = New McInstance(CaumcGameDirectory & "versions\26.4\").Load()
+                Dim Expected = CaumcGameDirectory & "runtime\java-runtime-epsilon\bin\java.exe"
+                Configs.JavaList.Reset()
+                Dim Selection = System.Threading.Tasks.Task.Run(Function() SelectOrDownloadJava(Instance, False))
+                PumpUntilComplete(Selection)
+                Dim Selected = Selection.GetAwaiter().GetResult()
+                Check(Selected IsNot Nothing AndAlso Selected.Version.Major = 25 AndAlso PathUtils.IsSame(Selected.JavaExePath, Expected),
+                      "26.4 无需手动导入即可选中本地 Java 25", Results)
+                PumpUntilComplete(JavaUtils.RefreshListAsync())
+                Check(Configs.JavaList.Get().Where(Function(Item) PathUtils.IsSame(Item.JavaExePath, Expected)).Count() = 1,
+                      "刷新后本地 Java 仅保留一项", Results)
+            End If
             Using Stream = System.Windows.Application.GetResourceStream(New Uri("/Plain Craft Launcher 2;component/Images/Splash.png", UriKind.Relative)).Stream
                 Dim Splash = BitmapDecoder.Create(Stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames(0)
                 Check(Splash.PixelWidth = 256 AndAlso Splash.PixelHeight = 256, "启动动画独立使用 256 像素图标", Results)

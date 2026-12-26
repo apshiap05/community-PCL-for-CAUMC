@@ -23,6 +23,6 @@ internal static class UpdateTarget {
         if (File.Exists(record + ".hang")) { Thread.Sleep(120000); return; }
         var nonce = Regex.Match(File.ReadAllText(record), "\"Nonce\"\\s*:\\s*\"([a-f0-9]+)\"").Groups[1].Value;
         File.WriteAllText(record + ".ready", "{\"nonce\":\"" + nonce + "\",\"pid\":" + Process.GetCurrentProcess().Id + "}");
-        Thread.Sleep(1000);
+        Thread.Sleep(15000);
     }
 }

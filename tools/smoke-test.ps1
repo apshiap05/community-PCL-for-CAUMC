@@ -1,12 +1,24 @@
-﻿param([string]$ExePath, [string]$ScratchRoot, [switch]$WithNetworkChecks, [string]$ModpackPath, [switch]$LaunchOffline, [string]$RegressionInstancePath, [switch]$WithGuideImageChecks, [string]$FabricRequestPath, [string]$SeedGameCachePath, [string]$ModUpdateFixturePath, [AllowEmptyString()][string]$ExpectedMicrosoftClientId, [switch]$WithLayoutChecks, [switch]$WithCurseForgeChecks, [switch]$WithLauncherUpdateChecks)
+﻿param([string]$ExePath, [string]$ScratchRoot, [switch]$WithNetworkChecks, [string]$ModpackPath, [switch]$LaunchOffline, [string]$RegressionInstancePath, [switch]$WithGuideImageChecks, [string]$FabricRequestPath, [string]$SeedGameCachePath, [string]$ModUpdateFixturePath, [AllowEmptyString()][string]$ExpectedMicrosoftClientId, [switch]$WithLayoutChecks, [switch]$WithCurseForgeChecks, [switch]$WithLauncherUpdateChecks, [string]$JavaRuntimeTestRoot)
 $ErrorActionPreference = 'Stop'
 $sourceRoot = Split-Path $PSScriptRoot
-if (-not $ExePath) { $ExePath = Join-Path $sourceRoot 'dist/PCL for CAUMC.exe' }
+. (Join-Path $PSScriptRoot 'release-file-name.ps1')
+if (-not $ExePath) { $ExePath = Join-Path (Join-Path $sourceRoot 'dist') (Get-CaumcReleaseFileName $sourceRoot) }
 if (-not $ScratchRoot) { $ScratchRoot = Join-Path $sourceRoot '.build/smoke' }
 $testRoot = Join-Path ([IO.Path]::GetFullPath($ScratchRoot)) ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $testRoot | Out-Null
 $testExe = Join-Path $testRoot 'PCL for CAUMC.exe'
 Copy-Item -LiteralPath $ExePath -Destination $testExe
+if ($JavaRuntimeTestRoot) {
+    $gameRoot = Join-Path $testRoot '.minecraft'
+    $instance = Join-Path $gameRoot 'versions/26.4'
+    $runtime = Join-Path $gameRoot 'runtime'
+    New-Item -ItemType Directory -Path $instance, $runtime -Force | Out-Null
+    foreach ($name in '26.4.json', '26.4.jar') {
+        Copy-Item -LiteralPath (Join-Path $JavaRuntimeTestRoot "versions/26.4/$name") -Destination $instance
+    }
+    Copy-Item -LiteralPath (Join-Path $JavaRuntimeTestRoot 'runtime/java-runtime-epsilon') -Destination $runtime -Recurse
+    New-Item -ItemType File -Path (Join-Path $testRoot 'java-runtime-test') | Out-Null
+}
 if ($WithLauncherUpdateChecks) {
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler /nologo /target:winexe /define:NEW_VERSION ("/out:" + (Join-Path $testRoot 'launcher-update.exe')) (Join-Path $sourceRoot 'tests/fixtures/UpdateTarget.cs')
