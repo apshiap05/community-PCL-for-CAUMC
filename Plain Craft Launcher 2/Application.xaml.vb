@@ -10,7 +10,7 @@ Public Class Application
                 Environment.Exit(PCLCS.CAUMC.LauncherUpdateTransaction.RunHelper(e.Args(1)))
             End If
             '核心初始化
-            MeloongCore.Main.Init(If(e.Args.Contains("--caumc-selftest"), "PCLForCAUMCTest", "PCL"))
+            MeloongCore.Main.Init(If(e.Args.Contains("--caumc-selftest"), CaumcSmoke.RegistryName, "PCL"))
             MeloongCore.Wpf.Main.Init()
             If e.Args.Contains("--caumc-selftest") Then
                 Logger.Instance = New PclLogger With {.logFolder = Paths.Base & "selftest-logs\", .MinLevel = LogLevel.Info}

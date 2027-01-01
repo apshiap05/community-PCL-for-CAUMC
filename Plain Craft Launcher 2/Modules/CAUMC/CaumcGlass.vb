@@ -15,6 +15,10 @@ Public Class CaumcGlassSurface
         .GradientStops = New GradientStopCollection From {New GradientStop(Color.FromArgb(75, 255, 255, 255), 0), New GradientStop(Colors.Transparent, 1)}}
     Private ReadOnly HoverGlow As Border
     Private LastBounds As Rect = Rect.Empty
+    Private LastProjection As Rect = Rect.Empty
+    Private LastSceneSize As Size = Size.Empty
+    Private LightOn As Boolean
+    Private Sampling As Boolean
     Private LastViewport As Rect = Rect.Empty
     Private LastSurfaceSize As Size = Size.Empty
     Private PointerHost As UIElement
@@ -88,7 +92,6 @@ Public Class CaumcGlassSurface
         Children.Add(HoverGlow)
         HideLight()
         ConfigureMaterial()
-        AddHandler LayoutUpdated, AddressOf RefreshSample
         AddHandler Loaded, AddressOf AttachPointer
         AddHandler Unloaded, AddressOf ReleaseBackdrop
     End Sub
@@ -104,7 +107,7 @@ Public Class CaumcGlassSurface
         Dim Blur As Double
         Select Case Material
             Case "Control"
-                Density = 0.86 : Thickness = 2.5 : Bezel = 6 : Blur = 8
+                Density = 0.88 : Thickness = 2.5 : Bezel = 6 : Blur = 8
             Case "Indicator"
                 Density = 0.82 : Thickness = 2 : Bezel = 4 : Blur = 6
             Case "Navigation"
@@ -119,7 +122,14 @@ Public Class CaumcGlassSurface
         LastBounds = Rect.Empty
     End Sub
 
+    Private Sub StartSampling()
+        If Sampling Then Return
+        AddHandler LayoutUpdated, AddressOf RefreshSample
+        Sampling = True
+    End Sub
+
     Private Sub AttachPointer(sender As Object, e As RoutedEventArgs)
+        RefreshBackdrop()
         PointerHost = TryCast(VisualTreeHelper.GetParent(Me), UIElement)
         If PointerHost Is Nothing Then Return
         AddHandler PointerHost.MouseMove, AddressOf TrackPointer
@@ -135,6 +145,11 @@ Public Class CaumcGlassSurface
     End Sub
 
     Private Sub ReleaseBackdrop(sender As Object, e As RoutedEventArgs)
+        RemoveHandler LayoutUpdated, AddressOf RefreshSample
+        Sampling = False
+        LightOn = False
+        HoverGlow.BeginAnimation(UIElement.OpacityProperty, Nothing)
+        LensEffect.SetLight(New Vector(-1, -1))
         Sample.Visual = Nothing
         LastBounds = Rect.Empty
         If PointerHost IsNot Nothing Then
@@ -148,24 +163,28 @@ Public Class CaumcGlassSurface
         LensEffect.SetLight(New Vector(Position.X - ActualWidth * 0.5, Position.Y - ActualHeight * 0.5))
         HoverBrush.Center = Position
         HoverBrush.GradientOrigin = Position
-        If HoverGlow IsNot Nothing Then
-            If Not SystemParameters.ClientAreaAnimation Then Return
-            If HoverGlow.Opacity = 0 Then HoverGlow.BeginAnimation(UIElement.OpacityProperty,
-                New DoubleAnimation(0.55, TimeSpan.FromMilliseconds(140)) With {.EasingFunction = New QuadraticEase With {.EasingMode = EasingMode.EaseOut}})
+        If LightOn Then Return
+        LightOn = True
+        If SystemParameters.ClientAreaAnimation Then
+            HoverGlow.BeginAnimation(UIElement.OpacityProperty, New DoubleAnimation(0.48, TimeSpan.FromMilliseconds(135)) With {
+                .EasingFunction = New QuadraticEase With {.EasingMode = EasingMode.EaseOut}})
         End If
     End Sub
 
     Friend Sub HideLight()
         LensEffect.SetLight(New Vector(-1, -1))
-        If HoverGlow IsNot Nothing Then HoverGlow.BeginAnimation(UIElement.OpacityProperty, New DoubleAnimation(0, TimeSpan.FromMilliseconds(220)))
+        If Not LightOn Then Return
+        LightOn = False
+        HoverGlow.BeginAnimation(UIElement.OpacityProperty, If(SystemParameters.ClientAreaAnimation,
+            New DoubleAnimation(0, TimeSpan.FromMilliseconds(200)) With {.FillBehavior = FillBehavior.Stop}, Nothing))
     End Sub
 
     Private Sub RefreshSample(sender As Object, e As EventArgs)
-        If ActualWidth <= 0 OrElse ActualHeight <= 0 Then Return
+        If ActualWidth <= 0 OrElse ActualHeight <= 0 OrElse (IsLoaded AndAlso Not IsVisible AndAlso PresentationSource.FromVisual(Me) IsNot Nothing) Then Return
         Dim R = Math.Min(Radius, Math.Min(ActualWidth, ActualHeight) * 0.5)
-        Shape.Rect = New Rect(0, 0, ActualWidth, ActualHeight)
-        Shape.RadiusX = R
-        Shape.RadiusY = R
+        Dim SurfaceSize As New Size(ActualWidth, ActualHeight)
+        If Shape.Rect.Size <> SurfaceSize Then Shape.Rect = New Rect(SurfaceSize)
+        If Shape.RadiusX <> R Then Shape.RadiusX = R : Shape.RadiusY = R
         Dim Scene = If(FrmMain Is Nothing, Nothing, FrmMain.GlassScene)
         If Scene Is Nothing OrElse Scene.ActualWidth <= 0 OrElse Scene.ActualHeight <= 0 Then Return
         Try
@@ -179,8 +198,12 @@ Public Class CaumcGlassSurface
                 Dim EndPoint = Scene.PointFromScreen(PointToScreen(New Point(1, 1)))
                 ToScene = New MatrixTransform(New Matrix(EndPoint.X - Origin.X, 0, 0, EndPoint.Y - Origin.Y, Origin.X, Origin.Y))
             End If
-            Dim Visible = Rect.Intersect(ToScene.TransformBounds(New Rect(0, 0, ActualWidth, ActualHeight)),
-                New Rect(0, 0, Scene.ActualWidth, Scene.ActualHeight))
+            ' Compare the full projection, not only the clipped viewport. A long card can scroll inside unchanged visible bounds.
+            Dim Projection = ToScene.TransformBounds(New Rect(SurfaceSize))
+            Dim SceneSize As New Size(Scene.ActualWidth, Scene.ActualHeight)
+            If Not LastBounds.IsEmpty AndAlso Projection = LastProjection AndAlso LastSceneSize = SceneSize AndAlso
+                SurfaceSize = LastSurfaceSize AndAlso Sample.Visual Is Scene Then Return
+            Dim Visible = Rect.Intersect(Projection, New Rect(SceneSize))
             If Visible.IsEmpty OrElse Visible.Width <= 0 OrElse Visible.Height <= 0 Then
                 Lens.Visibility = Visibility.Collapsed
                 Sample.Visual = Nothing
@@ -193,7 +216,8 @@ Public Class CaumcGlassSurface
             Const Padding As Double = 42
             Dim Viewport = New Rect(Local.X - Padding, Local.Y - Padding, Local.Width + Padding * 2, Local.Height + Padding * 2)
             Dim Bounds = ToScene.TransformBounds(Viewport)
-            Dim SurfaceSize As New Size(ActualWidth, ActualHeight)
+            LastProjection = Projection
+            LastSceneSize = SceneSize
             ' A scrolling long card can cover the same scene bounds while the
             ' visible viewport moves within the card. Both coordinate spaces
             ' must match before reusing the lens placement and shader inputs.
@@ -215,6 +239,9 @@ Public Class CaumcGlassSurface
     End Sub
 
     Friend Sub RefreshBackdrop()
+        ' A measured visual can be scrolled before it is attached to a window.
+        If IsLoaded OrElse (ActualHeight > 0 AndAlso ActualWidth > 0 AndAlso VisualTreeHelper.GetParent(Me) IsNot Nothing) Then StartSampling()
+        LastProjection = Rect.Empty
         RefreshSample(Me, EventArgs.Empty)
     End Sub
 

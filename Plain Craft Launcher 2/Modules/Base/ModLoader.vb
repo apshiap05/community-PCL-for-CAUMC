@@ -213,6 +213,12 @@ Public Module ModLoader
         Public Sub WaitForExit(Optional Input As Object = Nothing, Optional LoaderToSyncProgress As LoaderBase = Nothing, Optional IsForceRestart As Boolean = False,
                                Optional c As CancellationToken = Nothing, Optional p As ProgressProvider = Nothing)
             Start(Input, IsForceRestart)
+            WaitForCompletion(LoaderToSyncProgress, c, p)
+        End Sub
+
+        '只等这次执行。界面已经启动的任务可能在等待线程调度前失败或被取消，不能再次启动。
+        Friend Sub WaitForCompletion(Optional LoaderToSyncProgress As LoaderBase = Nothing,
+                                     Optional c As CancellationToken = Nothing, Optional p As ProgressProvider = Nothing)
             Do While State = LoadState.Loading
                 If LoaderToSyncProgress IsNot Nothing Then LoaderToSyncProgress.Progress = Progress
                 p?.Set(Progress)

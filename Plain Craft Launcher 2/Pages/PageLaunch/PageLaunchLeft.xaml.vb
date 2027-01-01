@@ -639,14 +639,22 @@ Finish:
             FrmMain.BtnExtraApril.ShowRefresh()
         End If
         '实际的启动
-        If BtnLaunch.Text = "启动游戏" Then
+        If BtnLaunchState = 3 Then
             McLaunchStart()
-        ElseIf BtnLaunch.Text = "下载游戏" Then
+        ElseIf BtnLaunchState = 2 Then
             FrmMain.PageChange(FormMain.PageType.Download, FormMain.PageSubType.DownloadInstall)
         End If
     End Sub
     Private BtnLaunchState As Integer = 0
     Private BtnLaunchInstance As McInstance = Nothing
+    Friend Sub StyleLaunchButton(HasGame As Boolean)
+        BtnLaunch.IsPrimary = HasGame
+        If HasGame Then
+            LabVersion.ClearValue(TextBlock.ForegroundProperty)
+        Else
+            LabVersion.SetResourceReference(TextBlock.ForegroundProperty, "GlassMutedInk")
+        End If
+    End Sub
     Public Sub RefreshButtonsUI() Handles BtnLaunch.Loaded
         If Not BtnLaunch.IsLoaded Then Return
         '获取当前状态
@@ -669,6 +677,7 @@ Finish:
            If(McInstanceSelected Is Nothing, "", McInstanceSelected.PathVersion) = If(BtnLaunchInstance Is Nothing, "", BtnLaunchInstance.PathVersion) Then GoTo ExitRefresh
         BtnLaunchInstance = McInstanceSelected
         BtnLaunchState = CurrentState
+        StyleLaunchButton(CurrentState = 3)
         Select Case CurrentState
             Case 0
                 Logger.Info("启动按钮：正在加载 Minecraft 版本")
@@ -688,7 +697,7 @@ Finish:
                 Logger.Info("启动按钮：无 Minecraft 版本，要求下载")
                 FrmLaunchLeft.BtnLaunch.Text = "下载游戏"
                 FrmLaunchLeft.BtnLaunch.IsEnabled = True
-                FrmLaunchLeft.LabVersion.Text = "未找到可用的游戏版本"
+                FrmLaunchLeft.LabVersion.Text = "当前目录还没有游戏版本"
                 FrmLaunchLeft.BtnVersion.IsEnabled = True
                 FrmLaunchLeft.BtnMore.Visibility = Visibility.Collapsed
             Case 3

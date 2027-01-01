@@ -77,7 +77,7 @@ Public Module CaumcLauncherUpdate
             Dim Pending = PendingDownload()
             If Pending IsNot Nothing Then
                 If Pending.State = "running" Then
-                    If Manual Then RunInUi(Sub() FrmMain.PageChange(FormMain.PageType.TaskManager))
+                    If Manual Then CaumcTaskCenter.OpenTask(Pending.Id)
                 ElseIf MyMsgBox("上次的启动器更新尚未完成，是否继续下载？", "继续启动器更新", "继续下载", "稍后", ForceWait:=True) = 1 Then
                     RunInUi(Sub() CaumcTaskCenter.ResumeTask(Pending.Id))
                 End If
@@ -97,9 +97,7 @@ Public Module CaumcLauncherUpdate
             Dim OwnClient = Client Is Nothing
             If OwnClient Then Client = New HttpClient With {.Timeout = TimeSpan.FromSeconds(15)}
             Try
-                Dim Service As New ArticleClient(Client, UpdateFolder & "article.json", LauncherUpdates.Source)
-                Dim Article = Await Service.RefreshAsync().ConfigureAwait(False)
-                Dim Latest = LauncherUpdates.Latest(Article, CurrentVersion)
+                Dim Latest = Await LauncherUpdates.CheckAsync(Client, UpdateFolder & "article.json", CurrentVersion).ConfigureAwait(False)
                 If Latest Is Nothing Then
                     If Manual Then MyMsgBox("当前已是最新正式版（" & LauncherUpdates.Display(CurrentVersion.ToString()) & "）。", "启动器更新", ForceWait:=True)
                     Return
@@ -123,7 +121,7 @@ Public Module CaumcLauncherUpdate
         Return MyMsgBox("当前版本：" & LauncherUpdates.Display(CurrentVersion.ToString()) & vbCrLf &
             "发现新版：" & LauncherUpdates.Display(Release.Version) & vbCrLf & vbCrLf & "下载完成后会再次询问是否重启安装。", "启动器更新",
             "现在更新", "稍后更新", "这个版本不再提醒", ForceWait:=True,
-            LinkText:="查看发布页面", LinkUrl:=LauncherUpdates.Source.AbsoluteUri)
+            LinkText:="查看发布页面", LinkUrl:=Release.Page)
     End Function
 
     Private Function PresentRestart(Version As String) As Boolean
@@ -159,18 +157,23 @@ Public Module CaumcLauncherUpdate
         If Archive Is Nothing Then
             Dim Pending = PendingDownload()
             If Pending IsNot Nothing Then
-                FrmMain.PageChange(FormMain.PageType.TaskManager)
+                CaumcTaskCenter.OpenTask(Pending.Id)
                 Return Nothing
             End If
         End If
         Dim Target = If(Archive, UpdateFolder & Guid.NewGuid().ToString("N") & ".exe")
         If Not PclDataImport.ContainsPath(UpdateFolder, Target) Then Throw New IOException("更新文件的缓存路径无效。")
-        Dim Value As New JObject From {{"type", "launcher-update"}, {"version", Release.Version}, {"url", Release.Url}, {"archive", Target}}
+        Dim Sources = {Release.Url, Release.BackupUrl}.Where(Function(Url) Not String.IsNullOrWhiteSpace(Url)).Distinct().ToArray()
+        Dim Value As New JObject From {{"type", "launcher-update"}, {"version", Release.Version}, {"url", Release.Url}, {"archive", Target},
+                                     {"backupUrl", Release.BackupUrl}, {"digest", Release.Digest}}
         Dim Loader As New LoaderCombo(Of String)("启动器更新 " & LauncherUpdates.Display(Release.Version), {
-            New LoaderDownload("下载启动器", New List(Of NetFile) From {New NetFile({Release.Url}, Target, New FileChecker With {.MinSize = 1024})}) With {.ProgressWeight = 9},
+            New LoaderDownload("下载启动器", New List(Of NetFile) From {New NetFile(Sources, Target, New FileChecker With {.MinSize = 1024, .Hash = If(String.IsNullOrEmpty(Release.Digest), Nothing, Release.Digest)})}) With {.ProgressWeight = 9},
             New LoaderTask(Of String, Integer)("检查启动器文件", Sub(Task)
                 Task.CreateCancellationToken().ThrowIfCancellationRequested()
                 LauncherUpdates.ValidateExecutable(Target, Release.Version)
+                Dim Checksum = LauncherUpdates.Hash(Target)
+                If Not String.IsNullOrEmpty(Release.Digest) AndAlso Checksum <> Release.Digest Then Throw New InvalidDataException("更新文件与 GitHub 正式版不一致。")
+                Value("sha256") = Checksum
             End Sub) With {.ProgressWeight = 1}})
         CaumcTaskCenter.Recipe(Loader, Value)
         AddHandler Loader.OnStateChangedUi, Sub(Item, State, Previous)
@@ -195,6 +198,7 @@ Public Module CaumcLauncherUpdate
             End If
             If Not PclDataImport.ContainsPath(UpdateFolder, Archive) Then Throw New IOException("更新缓存路径无效。")
             LauncherUpdates.ValidateExecutable(Archive, CStr(Value("version")))
+            If Not String.IsNullOrEmpty(CStr(Value("sha256"))) AndAlso LauncherUpdates.Hash(Archive) <> CStr(Value("sha256")) Then Throw New InvalidDataException("暂存的更新文件已变化，请重新下载。")
             Return Value
         Catch ex As Exception
             Logger.Warn(ex, "读取已下载的启动器更新失败")
@@ -280,6 +284,7 @@ Public Module CaumcLauncherUpdate
             Directory.CreateDirectory(Root)
             Dim Package = Path.Combine(Root, "package.exe")
             File.Copy(CStr(Value("archive")), Package)
+            If Not String.IsNullOrEmpty(CStr(Value("sha256"))) AndAlso LauncherUpdates.Hash(Package) <> CStr(Value("sha256")) Then Throw New InvalidDataException("更新文件在安装前发生了变化。")
             Dim Self = Process.GetCurrentProcess()
             Dim Tx As New LauncherUpdateTransaction With {.Target = PathExe, .Package = Package, .Version = CStr(Value("version")),
                 .Sha256 = LauncherUpdates.Hash(Package), .ParentId = Self.Id, .ParentStarted = Self.StartTime.ToUniversalTime().Ticks, .UseVersionedFileName = True}

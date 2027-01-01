@@ -5,7 +5,8 @@ param(
     [switch]$RunTests,
     [string]$MicrosoftClientId = $env:PCL_BUILD_MS_CLIENT_ID,
     [string]$MicrosoftClientIdFile,
-    [string]$CurseForgeKeyFile
+    [string]$CurseForgeKeyFile,
+    [byte[]]$CurseForgeResource
 )
 $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
@@ -25,6 +26,13 @@ if ($cfKey) {
     for ($index = 0; $index -lt $keyBytes.Length; $index++) { $encoded[$index] = $keyBytes[$index] -bxor $mask[$index] }
     $writer = New-Object IO.BinaryWriter([IO.File]::Create($credentialResource))
     try { $writer.Write([int]$keyBytes.Length); $writer.Write($mask); $writer.Write($encoded) } finally { $writer.Dispose() }
+} elseif ($CurseForgeResource) {
+    if ($CurseForgeResource.Length -lt 68 -or $CurseForgeResource.Length -gt 8196 -or
+        [BitConverter]::ToInt32($CurseForgeResource, 0) * 2 + 4 -ne $CurseForgeResource.Length) {
+        throw 'CurseForge 构建资源格式无效。'
+    }
+    New-Item -ItemType Directory -Force (Split-Path $credentialResource) | Out-Null
+    [IO.File]::WriteAllBytes($credentialResource, $CurseForgeResource)
 } elseif (Test-Path -LiteralPath $credentialResource) { Remove-Item -LiteralPath $credentialResource }
 $cfKey = $null
 & (Join-Path $sourceRoot 'tools/compile-glass-shader.ps1') -SourceRoot $sourceRoot
@@ -52,17 +60,19 @@ if (-not $MSBuildPath) {
     }
 }
 if (-not $MSBuildPath -or -not (Test-Path $MSBuildPath)) { throw '需要完整 MSBuild（Visual Studio 桌面构建工具，或使用 -MSBuildPath -PortableMSBuild 指定便携工具）。' }
-& dotnet build (Join-Path $sourceRoot 'PCLCS/PCLCS.csproj') -c Release -v:minimal
+& dotnet build (Join-Path $sourceRoot 'PCLCS/PCLCS.csproj') -c Release -v:minimal -m:1
 if ($LASTEXITCODE) { throw 'C# 依赖构建失败' }
 $buildArgs = @((Join-Path $sourceRoot 'Plain Craft Launcher 2/Plain Craft Launcher 2.vbproj'), '-t:Build', '-p:Configuration=Release', '-v:minimal')
 $buildArgs += "-p:CaumcMicrosoftClientId=$MicrosoftClientId"
+# dotnet has already built the SDK projects. VS 2022 cannot load the .NET 10 SDK.
+$buildArgs += "-p:CustomBeforeMicrosoftCommonTargets=$(Join-Path $sourceRoot 'tools/PrebuiltDependencies.targets')"
 if ($PortableMSBuild) {
     $packages = if ($PackagesPath) { [IO.Path]::GetFullPath($PackagesPath) } elseif ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget/packages' }
     $reference = Get-ChildItem (Join-Path $packages 'microsoft.netframework.referenceassemblies.net48') -Recurse -Filter mscorlib.dll | Select-Object -First 1
     if (-not $reference) { throw '找不到 .NET Framework 4.8 目标程序集' }
     $referenceRoot = Split-Path (Split-Path $reference.Directory.FullName)
     $buildArgs += "-p:TargetFrameworkRootPath=$referenceRoot\"
-    $buildArgs += "-p:CustomBeforeMicrosoftCommonTargets=$(Join-Path $sourceRoot 'tools/PrebuiltDependencies.targets')"
+
     $buildArgs += "-p:VbcToolPath=$(Join-Path (Split-Path $MSBuildPath) 'Roslyn')"
     $buildArgs += '-p:CodeAnalysisRuleSet='
 }
@@ -73,7 +83,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $releaseExe = Join-Path $dist (Get-CaumcReleaseFileName $sourceRoot)
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'Plain Craft Launcher 2/bin/Plain Craft Launcher 2.exe') -Destination $releaseExe -Force
 if ($RunTests) {
-    & dotnet build (Join-Path $sourceRoot 'tests/CAUMC.Tests.csproj') -c Release -v:minimal
+    & dotnet build (Join-Path $sourceRoot 'tests/CAUMC.Tests.csproj') -c Release -v:minimal -m:1
     if ($LASTEXITCODE) { throw '测试工程构建失败' }
     & (Join-Path $sourceRoot 'tests/bin/Release/net48/CAUMC.Tests.exe') (Join-Path $sourceRoot 'tests/fixtures/homepage.html') $releaseExe
     if ($LASTEXITCODE) { throw '文章测试失败' }

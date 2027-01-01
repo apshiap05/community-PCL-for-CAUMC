@@ -8,18 +8,37 @@ Friend Module CaumcRegression
         Dim OldLeft = Main.PanMainLeft.Child, OldRight = Main.PanMainRight.Child
         Dim OldLeftWidth = Main.PanMainLeft.Width, OldRightWidth = Main.PanMainRight.Width
         Dim OldLink = Main.BtnTitleSelect2.Visibility
+        Dim Routing = GetType(FormMain).GetField("IsChangingPage", BindingFlags.NonPublic Or BindingFlags.Instance)
+        Dim PreviousRouting = Routing.GetValue(Main)
+        Dim PreviousPage = Main.PanTitleSelect.Children.OfType(Of MyRadioButton)().FirstOrDefault(Function(B) B.Checked)
         Try
+            Routing.SetValue(Main, True)
             Main.BtnTitleSelect2.Visibility = Visibility.Collapsed
+            Main.BtnTitleTasks.SetChecked(True, False, False)
             Main.PanMainLeft.Child = New PageSpeedLeft()
             Dim Page As New PageSpeedRight()
             Page.RefreshTasks()
             Main.PanMainRight.Child = Page
             RenderGlassFrame(1000, 640, 200, "tasks", Results)
             RenderGlassFrame(774, 434, 170, "tasks-minimum", Results)
+            Dim FixedAt = LayoutBounds(Page.FilterAll, Page).Top
+            Page.PanBack.ScrollToEnd()
+            Page.UpdateLayout()
+            AssertRegression(Page.PanBack.VerticalOffset > 0 AndAlso LayoutBounds(Page.FilterAll, Page).Top = FixedAt,
+                "任务滚动后仍能切换筛选", Results)
+            Dim Failed = CaumcTaskCenter.Snapshot().First(Function(T) T.State = "failed")
+            Dim Card = Page.PanMain.Children.OfType(Of MyCard)().Single(Function(C) CStr(C.Tag) = Failed.Id)
+            ClickControl(Page.FilterHistory)
+            AssertRegression(Card.Visibility = Visibility.Collapsed, "已结束列表不混入待处理任务", Results)
+            Page.ShowTask(Failed.Id)
+            AssertRegression(Card.Visibility = Visibility.Visible AndAlso Page.FilterAll.ColorType = MyButton.ColorState.Highlight,
+                "从失败提示查看任务自动离开旧筛选并显示对应条目", Results)
         Finally
             Main.PanMainLeft.Child = OldLeft : Main.PanMainRight.Child = OldRight
             Main.PanMainLeft.Width = OldLeftWidth : Main.PanMainRight.Width = OldRightWidth
             Main.BtnTitleSelect2.Visibility = OldLink
+            PreviousPage?.SetChecked(True, False, False)
+            Routing.SetValue(Main, PreviousRouting)
         End Try
     End Sub
     Friend Sub RunGlassPreviews(Results As List(Of String))
@@ -34,6 +53,12 @@ Friend Module CaumcRegression
         Dim OldDismissed = Settings.Get(Of Boolean)("CaumcGuideDismissed")
         Dim OldClip = Main.PanForm.Clip
         Dim OldLinkVisibility = Main.BtnTitleSelect2.Visibility
+        Dim OldStatus = FrmLoginAuth.TextStatus.Text
+        Dim OldButton = FrmLaunchLeft.BtnLaunch.Text
+        Dim OldVersion = FrmLaunchLeft.LabVersion.Text
+        Dim OldEnabled = FrmLaunchLeft.BtnLaunch.IsEnabled
+        Dim OldPrimary = FrmLaunchLeft.BtnLaunch.IsPrimary
+        Dim OldSelect = FrmLaunchLeft.BtnVersion.IsEnabled
         Try
             Settings.Set("CaumcGuideDismissed", True)
             Main.ShapeTitleLogo.Visibility = Visibility.Collapsed
@@ -41,12 +66,21 @@ Friend Module CaumcRegression
             Main.LabTitleLogo.Text = CaumcName
             Main.BtnTitleSelect2.Visibility = Visibility.Collapsed
             Main.PanMainLeft.Child = FrmLaunchLeft
-            Dim GuidePanel As New StackPanel With {.Margin = New Thickness(25, 25, 25, 10)}
+            ' The login test just canceled a request. Render the normal, empty-library view.
+            FrmLoginAuth.TextStatus.Text = ""
+            FrmLaunchLeft.BtnLaunch.Text = "下载游戏"
+            FrmLaunchLeft.BtnLaunch.IsEnabled = True
+            FrmLaunchLeft.BtnVersion.IsEnabled = True
+            FrmLaunchLeft.LabVersion.Text = "当前目录还没有游戏版本"
+            FrmLaunchLeft.StyleLaunchButton(False)
+            Dim Home As New PageLaunchRight()
+            Home.PanHint.Visibility = Visibility.Collapsed
+            Home.PanLog.Visibility = Visibility.Collapsed
+            Dim GuidePanel = Home.PanCustom
             Dim Snapshot As New PCLCS.CAUMC.ArticleSnapshot With {.Source = CaumcArticle, .CheckedAt = DateTimeOffset.Now,
                 .Nodes = PCLCS.CAUMC.ArticleParser.Parse(File.ReadAllText(Paths.Base & "homepage.html"), New Uri(CaumcArticle))}
             CaumcHomepage.BuildPage(GuidePanel, Snapshot)
-            Dim GuideViewer As New MyScrollViewer With {.Content = GuidePanel, .VerticalScrollBarVisibility = ScrollBarVisibility.Auto}
-            Main.PanMainRight.Child = GuideViewer
+            Main.PanMainRight.Child = Home
             RenderGlassFrame(1000, 640, 300, "home", Results)
             AssertRegression(GuidePanel.Children.OfType(Of MyCard)().All(Function(Item) Item.GlassMaterial = "Navigation"),
                 "首页指南和左侧登录区使用相同透明材质", Results)
@@ -55,14 +89,60 @@ Friend Module CaumcRegression
             RunHomepageHierarchyChecks(Results)
             RunWindowCornerChecks(Results)
             RenderGlassFrame(774, 434, 300, "home-minimum", Results)
+            Using Local As New HttpClient(New CaumcSmoke.GuideTestHandler())
+                Dim Servers = CaumcHomepage.SelectGuide(GuidePanel, 8, Local)
+                CaumcSmoke.PumpUntilComplete(Servers)
+                Servers.GetAwaiter().GetResult()
+                RenderGlassFrame(1000, 640, 300, "servers", Results)
+                RenderGlassFrame(774, 434, 300, "servers-minimum", Results)
+                Dim FirstToggle = VisualDescendants(GuidePanel).OfType(Of MyButton)().First(Function(B) B.Text = "查看详情")
+                Dim NavAt = LayoutBounds(Home.HomeNavigation, Home).Top
+                ClickControl(FirstToggle)
+                RenderGlassFrame(1000, 640, 300, "servers-expanded", Results)
+                RenderGlassFrame(774, 434, 300, "servers-expanded-minimum", Results)
+                Home.PanBack.ScrollToEnd()
+                Home.UpdateLayout()
+                AssertRegression(Home.PanBack.VerticalOffset > 0 AndAlso LayoutBounds(Home.HomeNavigation, Home).Top = NavAt AndAlso
+                    Home.HomeNavigation.Visibility = Visibility.Visible, "展开与滚动服务器时四个页签固定可用", Results)
+                ClickControl(FirstToggle)
+                Home.UpdateLayout()
+                AssertRegression(FirstToggle.Text = "查看详情" AndAlso Home.PanBack.ScrollableHeight = 0,
+                    "原位收起后最小窗口无需滚动即可看到三台服务器", Results)
+                Home.PanBack.ScrollToHome()
+            End Using
+            If File.Exists(Paths.Base & "server-live-preview") Then
+                Dim LivePage = CaumcHomepage.SelectGuide(GuidePanel, 8)
+                CaumcSmoke.PumpUntilComplete(LivePage)
+                LivePage.GetAwaiter().GetResult()
+                Dim UntilStatus = DateTime.UtcNow.AddSeconds(9)
+                Dim States = VisualDescendants(GuidePanel).OfType(Of TextBlock)().Where(Function(B) B.Name = "CaumcServerStatus").ToList()
+                While States.Any(Function(B) B.Text = "正在查询…") AndAlso DateTime.UtcNow < UntilStatus
+                    CaumcSmoke.PumpUntilComplete(System.Threading.Tasks.Task.Delay(150))
+                End While
+                AssertRegression(States.Count > 0 AndAlso States.All(Function(B) B.Text <> "正在查询…"),
+                    "网页服务器清单与在线状态 " & String.Join(" / ", States.Select(Function(B) B.Text)), Results)
+                RenderGlassFrame(1060, 650, 300, "live", Results)
+                RenderGlassFrame(774, 434, 300, "live-minimum", Results)
+                ClickControl(VisualDescendants(GuidePanel).OfType(Of MyButton)().First(Function(B) B.Text = "查看详情"))
+                RenderGlassFrame(1060, 650, 300, "live-expanded", Results)
+                ClickControl(VisualDescendants(GuidePanel).OfType(Of MyButton)().First(Function(B) B.Text = "收起"))
+                Home.PanBack.ScrollToHome()
+            End If
 
-            Dim Dialog As New MyMsgText(New MyMsgBoxConverter With {.Title = "准备开始游玩", .Text = "登录 CAU 皮肤站后，导入社区提供的整合包。启动 Minecraft，再从多人游戏进入 CAUMC。", .Button1 = "知道了", .Button2 = "取消", .Button3 = ""})
+            Dim ServerPage As New PCLCS.CAUMC.ArticleSnapshot With {.Source = PCLCS.CAUMC.ServerCatalog.Source.AbsoluteUri,
+                .Nodes = PCLCS.CAUMC.ArticleParser.Parse(File.ReadAllText(Paths.Base & "servers.html"), PCLCS.CAUMC.ServerCatalog.Source)}
+            Dim Prompt = CaumcServers.InstallPrompt(PCLCS.CAUMC.ServerCatalog.Read(ServerPage).First(), True, "D:\CAUMC\.minecraft\", CheckArchive:=True)
+            Dim Dialog As New MyMsgText(Prompt)
             Dialog.TransformRotate.Angle = 0
             Dialog.TransformPos.Y = 0
             Main.PanMsg.Background = New SolidColorBrush(Color.FromArgb(90, 0, 0, 0))
             Main.PanMsg.Visibility = Visibility.Visible
             Main.PanMsg.Children.Add(Dialog)
             RenderGlassFrame(1000, 640, 300, "dialog", Results)
+            RenderGlassFrame(774, 434, 300, "dialog-minimum", Results)
+            AssertRegression(Dialog.Btn1.Text = "安装并进入" AndAlso Dialog.Btn1.IsPrimary AndAlso Dialog.Btn2.Text = "手动选择版本" AndAlso
+                Dialog.Btn3.Text = "取消" AndAlso Dialog.Btn3.IsQuiet AndAlso LayoutBounds(Dialog.Btn3, Main.PanForm).Right < 774,
+                "安装确认内容与三个操作在最小窗口可见", Results)
             Main.PanMsg.Children.Remove(Dialog)
             Main.PanMsg.Visibility = Visibility.Collapsed
             Main.PanMsg.Background = Brushes.Transparent
@@ -77,16 +157,27 @@ Friend Module CaumcRegression
             Dim Mods As New PageInstanceMod()
             Mods.PanAllBack.Visibility = Visibility.Visible : Mods.PanAllBack.Opacity = 1
             Mods.PanLoad.Visibility = Visibility.Collapsed
+            Mods.PanBack.Visibility = Visibility.Collapsed
             Mods.PanEmpty.Visibility = Visibility.Visible : Mods.PanEmpty.Opacity = 1
             Main.PanMainRight.Child = Mods
             RenderGlassFrame(1000, 640, 160, "instance-mods", Results)
-            Main.PanMainLeft.Child = New PageSelectLeft()
             Dim Versions As New PageSelectRight()
             Versions.PanAllBack.Visibility = Visibility.Visible : Versions.PanAllBack.Opacity = 1
             Versions.PanLoad.Visibility = Visibility.Collapsed
             Versions.PanEmpty.Visibility = Visibility.Visible : Versions.PanEmpty.Opacity = 1
             Main.PanMainRight.Child = Versions
-            RenderGlassFrame(1000, 640, 160, "versions", Results)
+            Dim OldList = McFolderList
+            Dim OldFolders = FrmSelectLeft
+            Try
+                McFolderList = New List(Of McFolder) From {New McFolder With {.Location = CaumcGameDirectory, .Name = "当前文件夹", .Type = McFolder.Types.Vanilla}}
+                FrmSelectLeft = New PageSelectLeft()
+                GetType(PageSelectLeft).GetMethod("McFolderListUI", BindingFlags.Instance Or BindingFlags.NonPublic).Invoke(FrmSelectLeft, Nothing)
+                Main.PanMainLeft.Child = FrmSelectLeft
+                RenderGlassFrame(1000, 640, 250, "versions", Results)
+            Finally
+                FrmSelectLeft = OldFolders
+                McFolderList = OldList
+            End Try
 
             Main.PanMainLeft.Child = New PageDownloadLeft()
             Main.PanMainRight.Child = New PageDownloadMod()
@@ -229,6 +320,12 @@ Friend Module CaumcRegression
             Main.PanMainRight.Width = OldRightWidth
             Main.PanForm.Clip = OldClip
             Main.BtnTitleSelect2.Visibility = OldLinkVisibility
+            FrmLoginAuth.TextStatus.Text = OldStatus
+            FrmLaunchLeft.BtnLaunch.Text = OldButton
+            FrmLaunchLeft.LabVersion.Text = OldVersion
+            FrmLaunchLeft.BtnLaunch.IsEnabled = OldEnabled
+            FrmLaunchLeft.StyleLaunchButton(OldPrimary)
+            FrmLaunchLeft.BtnVersion.IsEnabled = OldSelect
             Main.PanMsg.Children.Clear()
             Main.PanMsg.Visibility = Visibility.Collapsed
             Settings.Set("CaumcGuideDismissed", OldDismissed)
@@ -436,9 +533,15 @@ Friend Module CaumcRegression
         End Try
     End Sub
 
+    Private Sub ClickControl(Control As MyButton)
+        Control.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
+        Control.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
+    End Sub
+
     Private Sub RunHomepageHierarchyChecks(Results As List(Of String))
         Dim Previous = Settings.Get(Of Boolean)("CaumcGuideDismissed")
         Try
+
             For Each Guide In PCLCS.CAUMC.GuideCatalog.All
                 Settings.Set("CaumcGuideDismissed", False)
                 Dim Fixture = Paths.Base & If(Guide.PostId = 2, "homepage.html", If(Guide.PostId = 5, "guide-mods.html", "guide-skin.html"))
@@ -446,15 +549,18 @@ Friend Module CaumcRegression
                     .Nodes = PCLCS.CAUMC.ArticleParser.Parse(File.ReadAllText(Fixture), Guide.Source)}
                 Dim Panel As New StackPanel()
                 Dim Status = CaumcHomepage.BuildPage(Panel, Snapshot, Guide.PostId)
-                Status.Text = "已更新"
+                Status.Visibility = Visibility.Collapsed
                 For Each Width In {700, 390}
                     ArrangeLayout(Panel, Width, 1000)
-                    Dim Toolbar = Panel.Children.OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions")
+                    Dim Toolbar = VisualDescendants(Panel).OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions")
                     Dim Buttons = VisualDescendants(Panel).OfType(Of MyButton)().ToList()
                     Dim Actions = VisualDescendants(Toolbar).OfType(Of MyButton)().ToList()
-                    AssertRegression(Buttons.Where(Function(Item) Item.Text = "CAU 皮肤站").Count() = 1 AndAlso Buttons.Where(Function(Item) Item.Text = "导入整合包").Count() = 1,
-                        "首页常用入口仅出现一次，展开引导也不重复：" & Guide.PostId & "/" & Width, Results)
-                    AssertRegression(Actions.Count = 5 AndAlso Actions.Where(Function(Item) Item.IsPrimary).Count() = 1 AndAlso
+                    Dim LocalImportCount = If(Guide.PostId = 5, 1, 0)
+                    AssertRegression(Not Buttons.Any(Function(Item) Item.Text = "CAU 皮肤站") AndAlso
+                        Buttons.Where(Function(Item) Item.Text = "导入本地整合包").Count() = LocalImportCount AndAlso
+                        Buttons.Where(Function(Item) Item.Text = "皮肤站指南").Count() = 1,
+                        "首页保留一个皮肤站指南，本地导入仅在模组服指南出现：" & Guide.PostId & "/" & Width, Results)
+                    AssertRegression(Actions.Count = 2 + LocalImportCount AndAlso Actions.All(Function(Item) Item.IsQuiet) AndAlso
                         Actions.Single(Function(Item) Item.Text = "浏览器查看原文").Tag = Guide.Source.AbsoluteUri,
                         "公共操作、辅助工具层次分明且每页保留原文入口：" & Guide.PostId & "/" & Width, Results)
                     AssertRegression(Actions.All(Function(Item) LayoutBounds(Item, Panel).Left >= 0 AndAlso LayoutBounds(Item, Panel).Right <= Width + 1) AndAlso
@@ -464,13 +570,15 @@ Friend Module CaumcRegression
                 Next
                 Dim Toggle = VisualDescendants(Panel).OfType(Of MyButton)().Single(Function(Item) Item.Text = "收起引导")
                 For Index = 1 To 4
-                    Toggle.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
-                    Toggle.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
-                    AssertRegression(Panel.Children.OfType(Of MyCard).Count(Function(Item) Object.Equals(Item.Tag, "CAUMCGuide")) = If(Index Mod 2 = 0, 1, 0),
+                    ClickControl(Toggle)
+                    Dim Tips = VisualDescendants(Panel).OfType(Of TextBlock).Single(Function(Item) Item.Name = "CaumcGuideTips")
+                    AssertRegression((Tips.Visibility = Visibility.Visible) = (Index Mod 2 = 0) AndAlso Toggle.Text = If(Index Mod 2 = 0, "收起引导", "新手引导"),
                         "反复展开、收起不产生重复引导或按钮：" & Guide.PostId & "/" & Index, Results)
                 Next
                 Dim PreviousRight = FrmMain.PanMainRight.Child
                 Try
+                    ClickControl(Toggle)
+                    Panel.Margin = New Thickness(25, 25, 25, 10)
                     FrmMain.PanMainRight.Child = New MyScrollViewer With {.Content = Panel, .VerticalScrollBarVisibility = ScrollBarVisibility.Auto}
                     RenderGlassFrame(1000, 640, 300, "home-guide-" & Guide.PostId, Results)
                 Finally
@@ -699,6 +807,9 @@ Friend Module CaumcRegression
 
     Private Sub RenderGlassFrame(Width As Double, Height As Double, LeftWidth As Double, Name As String, Results As List(Of String))
         Dim Main = FrmMain
+        Main.PanBack.Width = Width + 16
+        Main.PanBack.Height = Height + 16
+        ArrangeLayout(Main.PanBack, Width + 16, Height + 16)
         Main.PanForm.Width = Width
         Main.PanForm.Height = Height
         Main.PanMain.Width = Width
@@ -807,6 +918,35 @@ Friend Module CaumcRegression
         Dim WasDismissed = Settings.Get(Of Boolean)("CaumcGuideDismissed")
         Try
             Settings.Set("CaumcGuideDismissed", True)
+            For Each ViewWidth In {Width, 795.0}
+                Dim Panel As New StackPanel With {.Margin = New Thickness(25, 25, 25, 10)}
+                Using Local As New HttpClient(New CaumcSmoke.GuideTestHandler())
+                    Dim Loading = CaumcHomepage.SelectGuide(Panel, 8, Local)
+                    CaumcSmoke.PumpUntilComplete(Loading)
+                    Loading.GetAwaiter().GetResult()
+                    Dim Viewer As New MyScrollViewer With {.Content = Panel, .Background = Brushes.White, .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled}
+                    Dim ViewHeight = If(ViewWidth = Width, Height, 610.0)
+                    ArrangeLayout(Viewer, ViewWidth, ViewHeight)
+                    Dim Controls = VisualDescendants(Viewer).OfType(Of MyButton)().Where(Function(B) B.Visibility = Visibility.Visible).ToList()
+                    AssertRegression(Controls.Where(Function(B) B.Text = "进入服务器").Count() = 3 AndAlso
+                        Controls.Where(Function(B) B.Text = "查看详情").Count() = 3 AndAlso Controls.Count = 10 AndAlso
+                        Controls.All(Function(B) LayoutBounds(B, Viewer).Left >= 23 AndAlso LayoutBounds(B, Viewer).Right <= ViewWidth - 23 AndAlso
+                        B.LabText.DesiredSize.Width <= B.ActualWidth + 1), "服务器列表默认每个服仅两个按钮 " & ViewWidth, Results)
+                    SaveLayoutPreview(Viewer, ViewWidth, ViewHeight, "servers-" & ViewWidth)
+                    Dim More = Controls.First(Function(B) B.Text = "查看详情")
+                    Dim OriginalBounds = LayoutBounds(More, Viewer)
+                    ClickControl(More)
+                    ArrangeLayout(Viewer, ViewWidth, ViewHeight)
+                    AssertRegression(More.Text = "收起" AndAlso LayoutBounds(More, Viewer) = OriginalBounds AndAlso
+                        VisualDescendants(Viewer).OfType(Of MyButton)().Any(Function(B) B.Text = "手动选择版本" AndAlso B.ActualWidth > 0),
+                        "原位展开并提供版本选择 " & ViewWidth, Results)
+                    SaveLayoutPreview(Viewer, ViewWidth, ViewHeight, "servers-manage-" & ViewWidth)
+                    ClickControl(More)
+                    ArrangeLayout(Viewer, ViewWidth, ViewHeight)
+                    AssertRegression(More.Text = "查看详情" AndAlso LayoutBounds(More, Viewer) = OriginalBounds,
+                        "同一控件收起且位置不变 " & ViewWidth, Results)
+                End Using
+            Next
             For Each Guide In PCLCS.CAUMC.GuideCatalog.All
                 Dim Fixture = Paths.Base & If(Guide.PostId = 2, "homepage.html", If(Guide.PostId = 5, "guide-mods.html", "guide-skin.html"))
                 Dim Snapshot As New PCLCS.CAUMC.ArticleSnapshot With {.Source = Guide.Source.AbsoluteUri, .CheckedAt = DateTimeOffset.Now,
@@ -819,7 +959,7 @@ Friend Module CaumcRegression
                 AssertRegression(Tabs.All(Function(Tab) LayoutBounds(Tab, Viewer).Left >= 24 AndAlso LayoutBounds(Tab, Viewer).Right <= Width - 24 AndAlso
                     Tab.LabText.DesiredSize.Width <= Tab.ActualWidth), "最小窗口下三个指南标题完整且不越界：" & Guide.PostId, Results)
                 Dim Body = Panel.Children.OfType(Of MyCard).Last().Children.OfType(Of StackPanel).Single()
-                Dim Toolbar = Panel.Children.OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions")
+                Dim Toolbar = Body.Children.OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions")
                 Dim Actions = VisualDescendants(Toolbar).OfType(Of MyButton).ToList()
                 AssertRegression(Actions.All(Function(Action) LayoutBounds(Action, Viewer).Left >= 24 AndAlso LayoutBounds(Action, Viewer).Right <= Width - 24),
                     "最小窗口下工具按钮换行后不越界：" & Guide.PostId, Results)
@@ -1082,6 +1222,13 @@ Friend Module CaumcRegression
             CaumcSmoke.PumpUntilComplete(DirectCast(Picture.Tag, System.Threading.Tasks.Task))
             AssertRegression(Picture.Source IsNot Nothing AndAlso Picture.Source.IsFrozen AndAlso Host.Children.OfType(Of TextBlock).Single().Visibility = Visibility.Collapsed,
                 "图片下载后完整解码并冻结，再显示正文图片", Results)
+            Handler.NotModified = True
+            Host = DirectCast(CaumcGuideImage.Create(Url, "fixture", Client), StackPanel)
+            Picture = Host.Children.OfType(Of Image).Single()
+            CaumcSmoke.PumpUntilComplete(DirectCast(Picture.Tag, System.Threading.Tasks.Task))
+            AssertRegression(Handler.Conditional AndAlso Picture.Source IsNot Nothing AndAlso Host.Children.OfType(Of TextBlock).Single().Visibility = Visibility.Collapsed,
+                "图片未更新时发送条件请求并保留本地解码结果", Results)
+            Handler.NotModified = False
             Handler.Fail = True
             Host = DirectCast(CaumcGuideImage.Create(Url, "fixture", Client), StackPanel)
             Picture = Host.Children.OfType(Of Image).Single()
@@ -1108,8 +1255,14 @@ Friend Module CaumcRegression
         Inherits HttpMessageHandler
         Friend Bytes As Byte()
         Friend Fail As Boolean
+        Friend Conditional As Boolean
+        Friend NotModified As Boolean
         Protected Overrides Function SendAsync(Request As HttpRequestMessage, CancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of HttpResponseMessage)
-            Return System.Threading.Tasks.Task.FromResult(New HttpResponseMessage(If(Fail, HttpStatusCode.ServiceUnavailable, HttpStatusCode.OK)) With {.Content = New ByteArrayContent(Bytes)})
+            Conditional = Request.Headers.IfNoneMatch.Any(Function(Entry) Entry.Tag = """fixture""")
+            If NotModified AndAlso Conditional Then Return System.Threading.Tasks.Task.FromResult(New HttpResponseMessage(HttpStatusCode.NotModified))
+            Dim Response As New HttpResponseMessage(If(Fail, HttpStatusCode.ServiceUnavailable, HttpStatusCode.OK)) With {.Content = New ByteArrayContent(Bytes)}
+            Response.Headers.ETag = New Headers.EntityTagHeaderValue("""fixture""")
+            Return System.Threading.Tasks.Task.FromResult(Response)
         End Function
     End Class
 

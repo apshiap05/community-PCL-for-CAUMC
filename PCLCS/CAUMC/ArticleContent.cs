@@ -18,6 +18,19 @@ public sealed class ArticleSnapshot {
     public string ETag { get; set; } = "";
     public DateTimeOffset? LastModified { get; set; }
     public List<ArticleNode> Nodes { get; set; } = [];
+
+    public bool SameContent(ArticleSnapshot? other) => other != null && Source == other.Source && EqualNodes(Nodes, other.Nodes);
+    private static bool EqualNodes(List<ArticleNode> a, List<ArticleNode> b) {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++) {
+            var x = a[i]; var y = b[i];
+            if (x.Kind != y.Kind || x.Url != y.Url || x.Level != y.Level || x.Text != y.Text || !EqualNodes(x.Children, y.Children)) return false;
+        }
+        return true;
+    }
+    internal static bool HasValidNodes(List<ArticleNode>? nodes) =>
+        nodes != null && nodes.All(n => n != null && n.Kind != null && n.Text != null && n.Url != null && HasValidNodes(n.Children));
 }
 
 public static class ArticleParser {
@@ -85,21 +98,24 @@ public sealed class ArticleClient {
         this.client = client;
         this.cacheFile = cacheFile;
         this.source = source ?? Source;
-        if (!GuideCatalog.All.Any(g => g.Source == this.source) && this.source != LauncherUpdates.Source) throw new ArgumentException("未配置的指南地址", nameof(source));
+        if (!GuideCatalog.All.Any(g => g.Source == this.source) && this.source != LauncherUpdates.Source &&
+            this.source != ServerCatalog.Source) throw new ArgumentException("未配置的指南地址", nameof(source));
     }
 
     public ArticleSnapshot? ReadCache() {
         try {
             if (!File.Exists(cacheFile) || new FileInfo(cacheFile).Length > 4 * 1024 * 1024) return null;
             var snapshot = JsonConvert.DeserializeObject<ArticleSnapshot>(File.ReadAllText(cacheFile));
-            return snapshot?.Source == source.AbsoluteUri && snapshot.Nodes.Count > 0 ? snapshot : null;
+            return snapshot?.Source == source.AbsoluteUri && snapshot.Nodes.Count > 0 && ArticleSnapshot.HasValidNodes(snapshot.Nodes) ? snapshot : null;
         } catch { return null; }
     }
 
-    public async Task<ArticleSnapshot> RefreshAsync(CancellationToken cancellationToken = default) {
-        var cached = ReadCache();
+    public Task<ArticleSnapshot> RefreshAsync(CancellationToken cancellationToken = default) => RefreshAsync(ReadCache(), cancellationToken);
+
+    public async Task<ArticleSnapshot> RefreshAsync(ArticleSnapshot? cached, CancellationToken cancellationToken) {
+        if (cached != null && cached.Source != source.AbsoluteUri) cached = null;
         using var request = new HttpRequestMessage(HttpMethod.Get, source);
-        request.Headers.UserAgent.ParseAdd("PCL-for-CAUMC/0.1");
+        request.Headers.UserAgent.ParseAdd("PCL-for-CAUMC");
         request.Headers.CacheControl = new() { NoCache = true };
         if (!string.IsNullOrEmpty(cached?.ETag)) request.Headers.TryAddWithoutValidation("If-None-Match", cached!.ETag);
         if (cached?.LastModified is not null) request.Headers.IfModifiedSince = cached.LastModified;
@@ -113,6 +129,7 @@ public sealed class ArticleClient {
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength > 2 * 1024 * 1024) throw new InvalidDataException("文章过大");
         using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        using var registration = cancellationToken.Register(stream.Dispose);
         using var buffer = new MemoryStream();
         var bytes = new byte[16384];
         int count;
@@ -126,14 +143,21 @@ public sealed class ArticleClient {
             Nodes = ArticleParser.Parse(Encoding.UTF8.GetString(buffer.ToArray()), source)
         };
         cancellationToken.ThrowIfCancellationRequested();
+        // A login page or an empty edit must never replace a working server list.
+        if (source == ServerCatalog.Source) ServerCatalog.Read(result);
         WriteCache(result);
         return result;
     }
 
+    private static readonly object CacheLock = new();
     private void WriteCache(ArticleSnapshot snapshot) {
         Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
-        var temp = cacheFile + ".new";
-        File.WriteAllText(temp, JsonConvert.SerializeObject(snapshot), new UTF8Encoding(false));
-        if (File.Exists(cacheFile)) File.Replace(temp, cacheFile, null); else File.Move(temp, cacheFile);
+        var temp = cacheFile + "." + Guid.NewGuid().ToString("N") + ".new";
+        try {
+            File.WriteAllText(temp, JsonConvert.SerializeObject(snapshot), new UTF8Encoding(false));
+            lock (CacheLock) {
+                if (File.Exists(cacheFile)) File.Replace(temp, cacheFile, null); else File.Move(temp, cacheFile);
+            }
+        } finally { File.Delete(temp); }
     }
 }

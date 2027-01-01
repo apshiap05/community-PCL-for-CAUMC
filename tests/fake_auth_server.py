@@ -14,6 +14,77 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == '/no-range.bin':
+            if self.headers.get('Range') or hasattr(self.server, 'full_sent'):
+                self.send_error(404)
+                return
+            self.server.full_sent = True
+            self.send_response(200)
+            self.send_header('Content-Length', str(2 * 1024 * 1024))
+            self.end_headers()
+            try:
+                for _ in range(32):
+                    self.wfile.write(b'Q' * 65536)
+                    time.sleep(0.005)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            return
+        if self.path in ('/unknown-size.bin', '/truncated.bin', '/valid.bin', '/invalid.bin', '/wrong-range.bin'):
+            size = 2 * 1024 * 1024 if self.path == '/unknown-size.bin' else 128 * 1024
+            data = b'Q' * size
+            if self.path == '/wrong-range.bin':
+                self.send_response(206)
+                self.send_header('Content-Range', f'bytes 1-{size}/{size+1}')
+                data = b'R' * size
+            else:
+                self.send_response(200)
+            if self.path != '/unknown-size.bin':
+                self.send_header('Content-Length', str(size))
+            self.end_headers()
+            if self.path == '/truncated.bin':
+                data = data[:2048]
+            elif self.path == '/invalid.bin':
+                data = b'X' * size
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            return
+        if self.path in ('/limited.bin', '/retry.bin', '/backup.bin'):
+            # The alternate host (localhost) is served by this same loopback fixture.
+            if self.path == '/limited.bin' or (self.path == '/retry.bin' and not hasattr(self.server, 'limited_at')):
+                if self.path == '/retry.bin':
+                    self.server.limited_at = time.monotonic()
+                self.send_response(429)
+                self.send_header('Retry-After', '1')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            elapsed = time.monotonic() - getattr(self.server, 'limited_at', time.monotonic())
+            data = ('backup' if self.path == '/backup.bin' else ('retried' if elapsed >= 0.98 else 'early')).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path == "/partial-mod.jar":
+            root = Path(sys.argv[1]).parent
+            file = root / "server-dependency.bin"
+            if not file.exists():
+                self.send_error(404)
+                return
+            size = file.stat().st_size
+            start = size // 2
+            if self.headers.get("Range") != f"bytes={start}-{size-1}":
+                self.send_error(416)
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{size-1}/{size}")
+            self.send_header("Content-Length", str(size-start))
+            self.end_headers()
+            (root / "server-dependency-range.txt").write_text(str(start))
+            self.wfile.write(file.read_bytes()[start:])
+            return
         if self.path.split('?', 1)[0] == '/launcher-update.exe':
             payload = (Path(sys.argv[1]).parent / 'launcher-update.exe').read_bytes()
             self.send_response(200)

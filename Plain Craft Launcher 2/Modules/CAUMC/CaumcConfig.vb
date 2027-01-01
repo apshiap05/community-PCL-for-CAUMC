@@ -94,7 +94,7 @@ Public Module CaumcConfig
 
     Friend Function CaumcRegistryLocation(Key As String, Test As Boolean) As String
         Dim Encrypted = Settings.Entries IsNot Nothing AndAlso Settings.Entries.ContainsKey(Key) AndAlso Settings.Entries(Key).Encrypted
-        Return "HKEY_CURRENT_USER\Software\" & If(Test, "PCLForCAUMCTest", If(CaumcIsAuthSetting(Key) OrElse Encrypted, "PCLForCAUMC", "PCL")) &
+        Return "HKEY_CURRENT_USER\Software\" & If(Test, CaumcSmoke.RegistryName, If(CaumcIsAuthSetting(Key) OrElse Encrypted, "PCLForCAUMC", "PCL")) &
             If(CaumcIsAuthSetting(Key), "\Auth\" & CaumcAuthScope, "")
     End Function
 

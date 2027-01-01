@@ -37,14 +37,28 @@ Public Module CaumcTaskCenter
         End SyncLock
     End Sub
 
-    Public Function Snapshot() As List(Of TaskRecord)
+    Friend ReadOnly Property Revision As Long
+        Get
+            Initialize()
+            Return Journal.Revision
+        End Get
+    End Property
+
+    Public Function Snapshot(Optional OnlyPending As Boolean = False) As List(Of TaskRecord)
         Initialize()
-        Return Journal.Summaries().OrderByDescending(Function(Item) Item.Created).ToList()
+        Return Journal.Summaries(OnlyPending).OrderByDescending(Function(Item) Item.Created).ToList()
     End Function
+
+    Friend Sub OpenTask(Id As String)
+        RunInUi(Sub()
+            FrmMain.PageChange(FormMain.PageType.TaskManager)
+            FrmSpeedRight?.ShowTask(Id)
+        End Sub)
+    End Sub
 
     Public Sub NotifyPending()
         Initialize()
-        If Journal.Snapshot().Any(Function(Item) Item.NeedsAttention) Then
+        If Journal.Summaries(True).Any(Function(Item) Item.NeedsAttention) Then
             RunInUi(Sub() Hint("有未完成的任务，可进入顶部「任务」选择继续", HintType.Blue))
         End If
     End Sub
@@ -145,6 +159,7 @@ Public Module CaumcTaskCenter
     Private Function KindText(Value As JObject, Name As String) As String
         Select Case CStr(Value("type"))
             Case "guide-pack" : Return "模组服整合包"
+            Case "server-install" : Return If(String.IsNullOrEmpty(CStr(Value("repair"))), "服务器安装", "服务器修复")
             Case "launcher-update" : Return "启动器更新"
             Case "local-pack" : Return "整合包导入"
             Case "pcl-import" : Return "旧 PCL 导入"
@@ -178,8 +193,10 @@ Public Module CaumcTaskCenter
         If Exiting Then Return Nothing
         Try
             If Not File.Tasks.Any(Function(Loader) Ids.ContainsKey(If(Loader.RealParent, Loader).Uuid)) Then Return Nothing
+            Dim Validator = DownloadCheckpoint.Validator(Response)
+            If File.FileSize <= 0 OrElse (String.IsNullOrEmpty(Validator) AndAlso String.IsNullOrEmpty(File.Check?.Hash)) Then Return Nothing
             Dim Cache = Checkpoints.GetOrAdd(File.LocalPath, Function(Target) DownloadCheckpoint.Open(CacheFolder, Target))
-            Cache.Begin(File.FileSize, DownloadCheckpoint.Validator(Response), File.Check?.Hash)
+            Cache.Begin(File.FileSize, Validator, File.Check?.Hash)
             Return Cache
         Catch ex As Exception
             Logger.Warn(ex, "建立下载恢复缓存失败")
@@ -197,7 +214,7 @@ Public Module CaumcTaskCenter
 
     Public Sub DownloadFinished(File As NetFile)
         If String.IsNullOrEmpty(File.LocalPath) OrElse String.IsNullOrEmpty(PathTemp) Then Return
-        If PclDataImport.ContainsPath(PathTemp, File.LocalPath) OrElse PclDataImport.ContainsPath(DataFolder & "Packages", File.LocalPath) Then Return
+        If PclDataImport.ContainsPath(PathTemp, File.LocalPath) Then Return
         Dim Cache As DownloadCheckpoint = Nothing
         If Checkpoints.TryRemove(File.LocalPath, Cache) Then
             Try
@@ -217,11 +234,31 @@ Public Module CaumcTaskCenter
             Logger.Warn(ex, "更新任务记录失败")
         End Try
     End Sub
+    ' The journal owns durable history. Release the loader graph when its last state is recorded.
+    Private Sub ReleaseLoader(Id As String, Loader As LoaderBase)
+        Dim Current As LoaderBase = Nothing
+        If Not Running.TryGetValue(Id, Current) OrElse Current IsNot Loader Then Return
+        Running.Remove(Id)
+        Dim RemovedId As String = Nothing
+        Ids.TryRemove(Loader.Uuid, RemovedId)
+        Dim Children As ConcurrentQueue(Of LoaderBase) = Nothing
+        If OwnedChildren.TryRemove(Id, Children) Then
+            For Each Child In Children
+                Ids.TryRemove(Child.Uuid, RemovedId)
+            Next
+        End If
+    End Sub
+
     Private Sub ObserveCore(Loader As LoaderBase)
         Dim Id As String = Nothing
         If Not Ids.TryGetValue(Loader.Uuid, Id) Then Return
         Dim Item = Journal.Find(Id)
-        If Item Is Nothing OrElse {"paused", "interrupted", "succeeded", "canceled", "failed"}.Contains(Item.State) Then Return
+        If Item Is Nothing OrElse Item.State <> "running" Then
+            If Loader.State <> LoadState.Loading AndAlso Loader.State <> LoadState.Waiting Then ReleaseLoader(Id, Loader)
+            Return
+        End If
+        Dim OldProgress = Item.Progress
+        Dim OldStage = Item.Stage
         Dim Previous = Item.State
         Dim Parts = Leaves(Loader).ToList()
         Dim Children As ConcurrentQueue(Of LoaderBase) = Nothing
@@ -231,15 +268,25 @@ Public Module CaumcTaskCenter
         If Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting Then
             Item.Progress = Math.Max(0, Math.Min(1, Loader.Progress))
         End If
-        Dim Downloads = Item.Downloads.ToDictionary(Function(Entry) Entry.Path, StringComparer.OrdinalIgnoreCase)
+        Dim Downloads As New Dictionary(Of String, DownloadSpec)(StringComparer.OrdinalIgnoreCase)
+        For Each Entry In Item.Downloads
+            Downloads(Entry.Path) = Entry
+        Next
+        Dim Changed As Boolean = False
         For Each Part In Parts.OfType(Of LoaderDownload)()
             For Each File In Part.Files.ToArray()
                 If File.State = NetState.Finished AndAlso CStr(Item.Recipe("type")) <> "files" AndAlso
                     Not String.Equals(File.LocalPath, CStr(Item.Recipe("archive")), StringComparison.OrdinalIgnoreCase) AndAlso
                     Not PclDataImport.ContainsPath(PathTemp, File.LocalPath) AndAlso Not PclDataImport.ContainsPath(DataFolder & "Packages", File.LocalPath) Then
-                    Downloads.Remove(File.LocalPath)
+                    If Downloads.Remove(File.LocalPath) Then Changed = True
                 Else
+                    Dim Known As DownloadSpec = Nothing
+                    If Downloads.TryGetValue(File.LocalPath, Known) AndAlso Known.Hash = File.Check?.Hash AndAlso
+                        Known.ActualSize = If(File.Check?.ActualSize, -1) AndAlso Known.MinSize = If(File.Check?.MinSize, -1) AndAlso
+                        Known.IsJson = If(File.Check?.IsJson, False) AndAlso Known.BrowserHeaders = File.SimulateBrowserHeaders AndAlso
+                        Known.Urls.SequenceEqual(File.Sources.Select(Function(Source) Source.Url)) Then Continue For
                     Downloads(File.LocalPath) = Spec(File)
+                    Changed = True
                 End If
             Next
         Next
@@ -266,9 +313,11 @@ Public Module CaumcTaskCenter
             Case LoadState.Canceled
                 Item.State = "canceled" : Item.Stage = "已取消"
         End Select
+        If Item.State = "running" AndAlso Not Changed AndAlso OldProgress = Item.Progress AndAlso OldStage = Item.Stage Then Return
         Item.Updated = DateTimeOffset.Now
         Journal.Put(Item)
         If Item.State <> "running" Then
+            ReleaseLoader(Id, Loader)
             Save()
             If Item.State = "succeeded" OrElse Item.State = "canceled" Then
                 Cleanup(Item)
@@ -283,7 +332,7 @@ Public Module CaumcTaskCenter
     Private Sub PresentFailure(Item As TaskRecord)
         If Tray IsNot Nothing AndAlso Not FrmMain.IsVisible Then RestoreWindow()
         MyMsgBox(Item.Error, Item.Name & "失败", "知道了", "查看任务", IsWarn:=True,
-            Button2Action:=Sub() FrmMain.PageChange(FormMain.PageType.TaskManager))
+            Button2Action:=Sub() OpenTask(Item.Id))
     End Sub
 
     Friend Sub ReloadForTests()
@@ -291,7 +340,7 @@ Public Module CaumcTaskCenter
         Tick()
         SyncLock Gate
             Journal = New TaskJournal(DataFolder & "tasks.json")
-            Running.Clear() : Ids.Clear() : Checkpoints.Clear()
+            Running.Clear() : Ids.Clear() : OwnedChildren.Clear() : Checkpoints.Clear()
         End SyncLock
     End Sub
     Friend Sub CheckpointNow()
@@ -303,19 +352,20 @@ Public Module CaumcTaskCenter
     End Sub
 
     Private Sub Tick()
-        If Interlocked.Exchange(Saving, 1) <> 0 OrElse Exiting Then Return
+        If Exiting OrElse Interlocked.Exchange(Saving, 1) <> 0 Then Return
         Try
             Dim Loaders As List(Of LoaderBase)
             SyncLock Gate
+                If Running.Count = 0 AndAlso Checkpoints.IsEmpty AndAlso Not Journal.HasChanges Then Return
                 Loaders = Running.Values.ToList()
             End SyncLock
             For Each Loader In Loaders
                 Observe(Loader)
             Next
-            For Each Cache As DownloadCheckpoint In Checkpoints.Values
-                Cache.Flush()
+            For Each Entry In Checkpoints
+                If Entry.Value.NeedsFlush Then Entry.Value.Flush()
             Next
-            Save()
+            If Journal.HasChanges Then Save()
         Catch ex As Exception
             Logger.Warn(ex, "保存任务记录失败")
         Finally
@@ -331,10 +381,10 @@ Public Module CaumcTaskCenter
     End Sub
 
     Public Function IsTracked(Loader As LoaderBase) As Boolean
-        Return Loader.RecoverySilent OrElse Ids.ContainsKey(Loader.Uuid)
+        Return Loader.RecoverySilent OrElse Not String.IsNullOrEmpty(Loader.RecoveryId) OrElse Ids.ContainsKey(Loader.Uuid)
     End Function
     Public Function HasPendingPack(Address As Uri) As Boolean
-        Return Snapshot().Any(Function(Item) (Item.State = "running" OrElse Item.NeedsAttention) AndAlso
+        Return Snapshot(True).Any(Function(Item) (Item.State = "running" OrElse Item.NeedsAttention) AndAlso
             CStr(Item.Recipe("type")) = "guide-pack" AndAlso CStr(Item.Recipe("url")) = GuidePackUpdates.Key(Address))
     End Function
     Public Function HasRunning() As Boolean
@@ -349,7 +399,7 @@ Public Module CaumcTaskCenter
         End SyncLock
         If Loader Is Nothing Then Return False
         Dim Parts = Leaves(Loader).Where(Function(Part) Part.State = LoadState.Loading).ToList()
-        Return {"files", "guide-pack", "save", "launcher-update"}.Contains(CStr(Item.Recipe("type"))) AndAlso
+        Return {"files", "guide-pack", "server-install", "save", "launcher-update"}.Contains(CStr(Item.Recipe("type"))) AndAlso
             Parts.Count > 0 AndAlso Parts.All(Function(Part) TypeOf Part Is LoaderDownload)
     End Function
     Public Sub StopTask(Id As String, Pause As Boolean)
@@ -360,7 +410,7 @@ Public Module CaumcTaskCenter
     Private Sub StopTaskCore(Id As String, Pause As Boolean)
         CheckpointNow()
         Dim Item = Journal.Find(Id)
-        If Item Is Nothing Then Return
+        If Item Is Nothing OrElse (Item.State <> "running" AndAlso Not Item.NeedsAttention) Then Return
         If Pause AndAlso Not CanPause(Item) Then Return
         Item.State = If(Pause, "paused", "canceled")
         Item.Stage = If(Pause, "已暂停", "已取消")
@@ -403,24 +453,21 @@ Public Module CaumcTaskCenter
         Dim PreviousError = Item.Error
         SyncLock Gate
             Dim Previous As LoaderBase = Nothing
-            If Running.TryGetValue(Id, Previous) Then
-                Running.Remove(Id)
-                Dim RemovedId As String = Nothing
-                Ids.TryRemove(Previous.Uuid, RemovedId)
-            End If
-            Dim Children As ConcurrentQueue(Of LoaderBase) = Nothing
-            If OwnedChildren.TryRemove(Id, Children) Then
-                For Each Child In Children
-                    Dim RemovedId As String = Nothing
-                    Ids.TryRemove(Child.Uuid, RemovedId)
-                Next
-            End If
+            If Running.TryGetValue(Id, Previous) Then ReleaseLoader(Id, Previous)
             Item.State = "running" : Item.Stage = "恢复下载进度" : Item.Error = ""
             Journal.Put(Item) : Save()
         End SyncLock
         System.Threading.Tasks.Task.Run(Async Function()
             Try
                 PreparePackRetry(Item, PreviousError)
+                SyncLock Gate
+                    Token.Token.ThrowIfCancellationRequested()
+                    Dim Current = Journal.Find(Id)
+                    If Current Is Nothing OrElse Current.State <> "running" Then Return
+                    Current.Downloads = Item.Downloads
+                    Journal.Put(Current)
+                    Save()
+                End SyncLock
                 Using Http As New HttpClient With {.Timeout = TimeSpan.FromSeconds(45)}
                     For Each Download In Item.Downloads
                         Token.Token.ThrowIfCancellationRequested()
@@ -482,7 +529,10 @@ Public Module CaumcTaskCenter
                             DownloadCheckpoint.Open(CacheFolder, Archive).Delete()
                         End Try
                     End If
-                    Loader = CaumcLauncherUpdate.StartDownload(New LauncherRelease With {.Version = CStr(Value("version")), .Url = CStr(Value("url"))}, Archive)
+                    Loader = CaumcLauncherUpdate.StartDownload(New LauncherRelease With {.Version = CStr(Value("version")), .Url = CStr(Value("url")),
+                        .BackupUrl = CStr(Value("backupUrl")), .Digest = CStr(Value("digest"))}, Archive)
+                Case "server-install"
+                    Loader = CaumcServerInstall.ResumeInstall(Value)
                 Case "guide-pack"
                     Dim Folder = CStr(Value("folder"))
                     If Not Directory.Exists(Folder) Then Throw New DirectoryNotFoundException("原游戏目录已不存在：" & Folder)
@@ -550,6 +600,33 @@ Public Module CaumcTaskCenter
 
     Private Sub PreparePackRetry(Item As TaskRecord, PreviousError As String)
         Dim Type = CStr(Item.Recipe("type")), Archive = CStr(Item.Recipe("archive"))
+        If Type = "server-install" Then
+            ' Resume only the owned archive and hash-checked Mod downloads. Never restore
+            ' transient version files or points in the directory of an interrupted build.
+            Dim PackageRoot = DataFolder & "Packages"
+            Dim Game = CStr(Item.Recipe("folder"))
+            If Not Directory.Exists(Game) OrElse Not PathUtils.IsSame(Game, McFolderSelected) Then
+                Throw New IOException("请先在「版本选择」中切回原游戏目录：" & Game)
+            End If
+            ServerPackages.RemoveWorkFolder(Game, CStr(Item.Recipe("attempt")), False)
+            Dim Obsolete = Item.Downloads.Where(Function(D)
+                If Not String.IsNullOrEmpty(Archive) AndAlso String.Equals(D.Path, Archive, StringComparison.OrdinalIgnoreCase) AndAlso
+                    PclDataImport.ContainsPath(PackageRoot, D.Path) Then Return False
+                Return Not ServerPackages.IsDependency(PackageRoot, CStr(Item.Recipe("packageId")), D)
+            End Function).ToList()
+            For Each Old In Obsolete
+                Item.Downloads.Remove(Old)
+            Next
+            If String.IsNullOrEmpty(Archive) OrElse Not File.Exists(Archive) OrElse
+               Not PclDataImport.ContainsPath(DataFolder & "Packages", Archive) Then Return
+            If PreviousError.Contains("InvalidDataException") OrElse PreviousError.Contains("压缩包") OrElse PreviousError.Contains("解压失败") Then
+                File.Delete(Archive)
+                Dim InvalidCache As DownloadCheckpoint = Nothing
+                If Not Checkpoints.TryRemove(Archive, InvalidCache) Then InvalidCache = DownloadCheckpoint.Open(CacheFolder, Archive)
+                InvalidCache.Delete()
+            End If
+            Return
+        End If
         If Not {"guide-pack", "resource-pack"}.Contains(Type) OrElse Not File.Exists(Archive) Then Return
         Dim Invalid = PreviousError.Contains("InvalidDataException") OrElse PreviousError.Contains("损坏")
         Try
@@ -746,13 +823,19 @@ Public Module CaumcTaskCenter
 
     Private Sub Cleanup(Item As TaskRecord)
         Try
+            Dim Active = Journal.PendingPaths(Item.Id)
             For Each Download In Item.Downloads
-                If Journal.Snapshot().Any(Function(Other) Other.Id <> Item.Id AndAlso (Other.State = "running" OrElse Other.NeedsAttention) AndAlso
-                    Other.Downloads.Any(Function(File) PathUtils.IsSame(File.Path, Download.Path))) Then Continue For
+                If Active.Contains(Download.Path) Then Continue For
                 Dim Cache As DownloadCheckpoint = Nothing
                 If Not Checkpoints.TryRemove(Download.Path, Cache) Then Cache = DownloadCheckpoint.Open(CacheFolder, Download.Path)
                 Cache.Delete()
             Next
+            If CStr(Item.Recipe("type")) = "server-install" Then
+                ServerPackages.RemoveWorkFolder(DataFolder & "Packages", CStr(Item.Recipe("packageId")), True)
+                If Item.State = "canceled" AndAlso Directory.Exists(CStr(Item.Recipe("folder"))) Then
+                    ServerPackages.RemoveWorkFolder(CStr(Item.Recipe("folder")), CStr(Item.Recipe("attempt")), False)
+                End If
+            End If
             Dim Archive = CStr(Item.Recipe("archive"))
             If Item.State = "canceled" AndAlso CStr(Item.Recipe("type")) = "launcher-update" AndAlso
                 Not String.IsNullOrEmpty(Archive) AndAlso PclDataImport.ContainsPath(Paths.Base & "PCL\Updates", Archive) AndAlso File.Exists(Archive) Then File.Delete(Archive)

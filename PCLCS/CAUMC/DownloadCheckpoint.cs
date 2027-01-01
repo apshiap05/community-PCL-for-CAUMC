@@ -24,17 +24,19 @@ public sealed class DownloadCheckpoint {
     private readonly string dataPath, metaPath;
     private Metadata meta;
     private bool dirty;
+    private FileStream? writer;
+    public bool NeedsFlush { get { lock (gate) return dirty || writer != null; } }
     private DownloadCheckpoint(string root, string target) {
         Directory.CreateDirectory(root);
         using var sha = SHA256.Create();
         var key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(System.IO.Path.GetFullPath(target).ToUpperInvariant()))).Replace("-", "");
         dataPath = System.IO.Path.Combine(root, key + ".part"); metaPath = dataPath + ".json";
-        try { meta = JsonConvert.DeserializeObject<Metadata>(File.ReadAllText(metaPath)) ?? new(); }
-        catch (Exception ex) when (ex is IOException or JsonException) { meta = new(); }
-        if (!File.Exists(dataPath)) meta.Ranges.Clear();
+        try { meta = File.Exists(metaPath) ? JsonConvert.DeserializeObject<Metadata>(File.ReadAllText(metaPath)) ?? new() : new(); }
+        catch (Exception ex) when (ex is IOException or JsonException or OverflowException) { meta = new(); }
         if (!string.Equals(meta.Target, target, StringComparison.OrdinalIgnoreCase)) meta = new() { Target = target };
+        meta.Hash ??= ""; meta.Validator ??= "";
         var actualLength = File.Exists(dataPath) ? new FileInfo(dataPath).Length : 0;
-        meta.Ranges = Merge(meta.Ranges.Where(r => r.Length == 2 && r[0] >= 0 && r[0] < r[1] && r[1] <= actualLength && r[1] <= meta.Length));
+        meta.Ranges = Merge((meta.Ranges ?? new()).Where(r => r is { Length: 2 } && r[0] >= 0 && r[0] < r[1] && r[1] <= actualLength && r[1] <= meta.Length));
     }
     public static DownloadCheckpoint Open(string root, string target) => new(root, target);
     public long SavedBytes { get { lock (gate) return meta.Ranges.Sum(r => r[1] - r[0]); } }
@@ -44,27 +46,52 @@ public sealed class DownloadCheckpoint {
             var same = meta.Length == length && length > 0 &&
                 (!string.IsNullOrEmpty(hash) ? string.Equals(meta.Hash, hash, StringComparison.OrdinalIgnoreCase) :
                 !string.IsNullOrEmpty(validator) && meta.Validator == validator);
-            if (!same) { meta.Ranges.Clear(); if (File.Exists(dataPath)) File.Delete(dataPath); }
+            if (!same) {
+                CloseWriter();
+                meta.Ranges.Clear();
+                // Invalidate persisted ranges before reusing the same path for a new revision.
+                File.Delete(metaPath);
+                File.Delete(dataPath);
+            }
             meta.Length = length; meta.Validator = validator ?? ""; meta.Hash = hash ?? ""; dirty = true;
         }
     }
     public void Write(long offset, byte[] bytes, int count) {
         lock (gate) {
-            if (meta.Length <= 0 || offset < 0 || count <= 0 || offset + count > meta.Length) return;
-            using (var stream = new FileStream(dataPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read)) {
-                if (stream.Length == 0 && Environment.OSVersion.Platform == PlatformID.Win32NT)
-                    DeviceIoControl(stream.SafeFileHandle, 0x900C4, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero); // FSCTL_SET_SPARSE
-                stream.Position = offset; stream.Write(bytes, 0, count);
+            if (meta.Length <= 0 || offset < 0 || count <= 0 || count > bytes.Length || offset > meta.Length - count) return;
+            if (writer == null) {
+                writer = new FileStream(dataPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 4096, FileOptions.RandomAccess);
+                if (writer.Length == 0 && Environment.OSVersion.Platform == PlatformID.Win32NT)
+                    DeviceIoControl(writer.SafeFileHandle, 0x900C4, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero); // FSCTL_SET_SPARSE
             }
-            meta.Ranges.Add([offset, offset + count]);
-            if (meta.Ranges.Count > 64) meta.Ranges = Merge(meta.Ranges);
+            if (writer.Position != offset) writer.Position = offset;
+            writer.Write(bytes, 0, count);
+            // Keep ranges sorted and disjoint. Adjacent network buffers extend the same range in place.
+            long end = offset + count;
+            int i = 0;
+            while (i < meta.Ranges.Count && meta.Ranges[i][1] < offset) i++;
+            if (i == meta.Ranges.Count || meta.Ranges[i][0] > end) meta.Ranges.Insert(i, [offset, end]);
+            else {
+                var current = meta.Ranges[i];
+                current[0] = Math.Min(current[0], offset);
+                current[1] = Math.Max(current[1], end);
+                while (i + 1 < meta.Ranges.Count && meta.Ranges[i + 1][0] <= current[1]) {
+                    current[1] = Math.Max(current[1], meta.Ranges[i + 1][1]);
+                    meta.Ranges.RemoveAt(i + 1);
+                }
+            }
             dirty = true;
         }
     }
+    private void CloseWriter() {
+        var stream = writer;
+        writer = null;
+        stream?.Dispose();
+    }
     public void Flush() {
         lock (gate) {
+            CloseWriter();
             if (!dirty) return;
-            meta.Ranges = Merge(meta.Ranges);
             File.WriteAllText(metaPath + ".new", JsonConvert.SerializeObject(meta));
             if (File.Exists(metaPath)) File.Replace(metaPath + ".new", metaPath, null); else File.Move(metaPath + ".new", metaPath);
             dirty = false;
@@ -85,39 +112,56 @@ public sealed class DownloadCheckpoint {
     // Preparation runs only after the user chooses Resume. Normal scheduling stays in PCL.
     // False means no usable checkpoint: let the native loader download and validate normally.
     public async Task<bool> RestoreAsync(HttpClient http, DownloadSpec spec, CancellationToken token, Action<double>? progress = null) {
+        token.ThrowIfCancellationRequested();
         if (spec.Checker().Check(spec.Path) == null) return true;
+        Flush();
         lock (gate) {
             if (meta.Length <= 0 || meta.Ranges.Count == 0 || (meta.Hash.Length == 0 && meta.Validator.Length == 0)) return false;
+            if (spec.ActualSize > 0 && meta.Length != spec.ActualSize) return false;
             if (meta.Hash.Length > 0 && !string.Equals(meta.Hash, spec.Hash, StringComparison.OrdinalIgnoreCase)) return false;
         }
         Exception? last = null;
+        var buffer = new byte[65536];
+        var unavailable = new HashSet<string>(StringComparer.Ordinal);
+        var noRange = false;
         for (var attempt = 0; attempt < 3; attempt++) foreach (var url in spec.Urls) {
             token.ThrowIfCancellationRequested();
+            if (unavailable.Contains(url)) continue;
             try {
                 List<long[]> gaps; long length; string validator;
                 lock (gate) {
                     length = meta.Length; validator = meta.Validator;
                     gaps = new(); long next = 0;
-                    foreach (var range in Merge(meta.Ranges)) { if (range[0] > next) gaps.Add([next, range[0]]); next = range[1]; }
+                    foreach (var range in meta.Ranges) { if (range[0] > next) gaps.Add([next, range[0]]); next = range[1]; }
                     if (next < length) gaps.Add([next, length]);
                 }
                 foreach (var gap in gaps) {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(30));
                     using var request = new HttpRequestMessage(HttpMethod.Get, url);
                     request.Headers.Range = new RangeHeaderValue(gap[0], gap[1] - 1);
                     if (validator.Length > 0) request.Headers.TryAddWithoutValidation("If-Range", validator);
                     if (spec.BrowserHeaders) { request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0"); request.Headers.Referrer = new Uri(url); }
-                    using var response = await (Sender?.Invoke(http, request, token) ?? http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
+                    using var response = await (Sender?.Invoke(http, request, timeout.Token) ?? http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)).ConfigureAwait(false);
                     if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.RequestedRangeNotSatisfiable) {
-                        Begin(-1, "", ""); Flush(); return false;
+                        unavailable.Add(url); noRange = true;
+                        throw new IOException("下载源不支持此断点，尝试其他来源。");
                     }
+                    if ((int)response.StatusCode == 429 || response.StatusCode == HttpStatusCode.ServiceUnavailable && response.Headers.RetryAfter != null)
+                        unavailable.Add(url);
                     response.EnsureSuccessStatusCode();
                     var range = response.Content.Headers.ContentRange;
                     if (response.StatusCode != HttpStatusCode.PartialContent || range?.From != gap[0] || range.To != gap[1] - 1 || range.Length != length ||
-                        (meta.Hash.Length == 0 && Validator(response) != validator)) { Begin(-1, "", ""); Flush(); return false; }
+                        !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                        (meta.Hash.Length == 0 && Validator(response) != validator)) {
+                        unavailable.Add(url); noRange = true;
+                        throw new IOException("下载源返回的文件与断点不一致。");
+                    }
                     using var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-                    var buffer = new byte[65536]; long offset = gap[0];
+                    using var registration = timeout.Token.Register(input.Dispose);
+                    long offset = gap[0];
                     while (offset < gap[1]) {
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                        timeout.CancelAfter(TimeSpan.FromSeconds(30));
                         var read = await input.ReadAsync(buffer, 0, (int)Math.Min(buffer.Length, gap[1] - offset), timeout.Token).ConfigureAwait(false);
                         if (read == 0) throw new EndOfStreamException("下载连接提前结束");
                         Write(offset, buffer, read); offset += read; progress?.Invoke((double)SavedBytes / length);
@@ -125,15 +169,31 @@ public sealed class DownloadCheckpoint {
                     Flush();
                 }
                 token.ThrowIfCancellationRequested();
-                if (spec.Checker().Check(dataPath) is { } error) { Begin(-1, "", ""); Flush(); throw new InvalidDataException(error); }
+                if (new FileInfo(dataPath).Length != length || spec.Checker().Check(dataPath) != null) {
+                    Begin(-1, "", ""); Flush(); return false;
+                }
+                token.ThrowIfCancellationRequested();
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(spec.Path)!);
-                File.Copy(dataPath, spec.Path, true);
+                var pending = spec.Path + "." + Guid.NewGuid().ToString("N") + ".part";
+                try {
+                    File.Copy(dataPath, pending);
+                    token.ThrowIfCancellationRequested();
+                    if (File.Exists(spec.Path)) File.Replace(pending, spec.Path, null);
+                    else File.Move(pending, spec.Path);
+                } finally { File.Delete(pending); }
                 return true;
-            } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException) {
-                token.ThrowIfCancellationRequested(); last = ex; Flush();
+            } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or ObjectDisposedException) {
+                Flush(); token.ThrowIfCancellationRequested(); last = ex;
             }
         }
+        if (noRange) { Begin(-1, "", ""); Flush(); return false; }
         throw new IOException("恢复下载失败，已保留进度。", last);
     }
-    public void Delete() { lock (gate) { if (File.Exists(dataPath)) File.Delete(dataPath); if (File.Exists(metaPath)) File.Delete(metaPath); meta.Ranges.Clear(); dirty = false; } }
+    public void Delete() {
+        lock (gate) {
+            CloseWriter();
+            File.Delete(dataPath); File.Delete(metaPath); File.Delete(metaPath + ".new");
+            meta.Ranges.Clear(); meta.Length = 0; dirty = false;
+        }
+    }
 }

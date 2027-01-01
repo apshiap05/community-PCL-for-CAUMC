@@ -5,7 +5,9 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
     xmlns:behaviors="clr-namespace:PCL.Controls.Behaviors"
     xmlns:local="clr-namespace:PCL" PanScroll="PanBack">
-    <local:MyScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" x:Name="PanBack">
+    <DockPanel>
+        <Border x:Name="HomeNavigation" DockPanel.Dock="Top" Margin="25,25,25,0" Visibility="Collapsed" />
+        <local:MyScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" x:Name="PanBack">
         <StackPanel Name="PanMain" Margin="25,25,25,10" Grid.IsSharedSizeScope="True">
             <local:MyHint x:Name="PanHint" RelativeSetup="HintSnapshot" Theme="Blue" CanClose="True" Margin="0,0,0,15"
                           Text="快照版 PCL 包含尚未正式发布的测试功能，仅限赞助者自己使用。&#xa;请不要随意发给其他人，或是用来制作整合包哦！" />
@@ -17,5 +19,6 @@
                          VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled" />
             </local:MyCard>
         </StackPanel>
-    </local:MyScrollViewer>
+        </local:MyScrollViewer>
+    </DockPanel>
 </local:MyPageRight>

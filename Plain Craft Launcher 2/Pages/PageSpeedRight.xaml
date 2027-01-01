@@ -1,24 +1,23 @@
 <local:MyPageRight xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:PCL"
     x:Class="PageSpeedRight" PanScroll="PanBack">
-    <local:MyScrollViewer x:Name="PanBack" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Margin="25,25,25,10">
-            <local:MyCard Margin="0,0,0,15">
-                <StackPanel Margin="18,16">
-                    <TextBlock Text="任务中心" FontSize="20" FontWeight="SemiBold" />
-                    <TextBlock Text="下载、安装和导入进度都在这里。" Margin="0,6,0,12" />
-                    <WrapPanel>
-                        <local:MyButton x:Name="FilterAll" Text="全部" Height="32" Width="82" Margin="0,0,8,0" ColorType="Highlight" />
-                        <local:MyButton x:Name="FilterActive" Text="进行中" Height="32" Width="82" Margin="0,0,8,0" />
-                        <local:MyButton x:Name="FilterPending" Text="待处理" Height="32" Width="82" Margin="0,0,8,0" />
-                        <local:MyButton x:Name="FilterHistory" Text="已结束" Height="32" Width="82" />
-                    </WrapPanel>
-                </StackPanel>
-            </local:MyCard>
+    <DockPanel>
+        <Grid DockPanel.Dock="Top" Margin="25,25,25,10">
+                <local:CaumcGlassSurface Material="Navigation" Radius="14" />
+                <UniformGrid Rows="1" Margin="4">
+                    <local:MyButton x:Name="FilterAll" Text="全部任务" IsSegment="True" IsQuiet="True" Height="34" ColorType="Highlight" />
+                    <local:MyButton x:Name="FilterActive" Text="进行中" IsSegment="True" IsQuiet="True" Height="34" />
+                    <local:MyButton x:Name="FilterPending" Text="待处理" IsSegment="True" IsQuiet="True" Height="34" />
+                    <local:MyButton x:Name="FilterHistory" Text="已结束" IsSegment="True" IsQuiet="True" Height="34" />
+                </UniformGrid>
+        </Grid>
+        <local:MyScrollViewer x:Name="PanBack" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="25,0,25,10">
             <StackPanel x:Name="PanMain" />
             <local:MyCard x:Name="EmptyCard">
                 <TextBlock x:Name="EmptyText" Text="还没有任务" Margin="18" FontSize="15" />
             </local:MyCard>
-        </StackPanel>
-    </local:MyScrollViewer>
+            </StackPanel>
+        </local:MyScrollViewer>
+    </DockPanel>
 </local:MyPageRight>

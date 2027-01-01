@@ -25,6 +25,10 @@ Public Class MyMsgText
                 Btn1.ColorType = MyButton.ColorState.Red
                 LabTitle.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushRedLight")
             End If
+            If Converter.HighLight AndAlso Not Converter.IsWarn AndAlso Converter.Button2 <> "" Then
+                Btn1.IsPrimary = True
+                If Converter.Button3 = "取消" Then Btn3.IsQuiet = True
+            End If
             Btn2.Text = Converter.Button2
             Btn3.Text = Converter.Button3
             Btn2.Visibility = If(Converter.Button2 = "", Visibility.Collapsed, Visibility.Visible)

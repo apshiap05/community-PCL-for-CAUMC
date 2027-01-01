@@ -99,12 +99,12 @@ Public Class PageSelectRight
                 PanEmpty.Visibility = Visibility.Visible
                 PanBack.Visibility = Visibility.Collapsed
                 If ShowHidden Then
-                    LabEmptyTitle.Text = "无隐藏版本"
-                    LabEmptyContent.Text = "没有版本被隐藏，你可以在版本设置的版本分类选项中隐藏版本。" & vbCrLf & "再次按下 F11 即可退出隐藏版本查看模式。"
+                    LabEmptyTitle.Text = "没有隐藏的版本"
+                    LabEmptyContent.Text = "可在「版本设置」中隐藏游戏版本。按 F11 返回版本列表。"
                     BtnEmptyDownload.Visibility = Visibility.Collapsed
                 Else
-                    LabEmptyTitle.Text = "无可用版本"
-                    LabEmptyContent.Text = "未找到任何版本的游戏，请先下载任意版本的游戏。" & vbCrLf & "若有已存在的游戏，请在左边的列表中选择添加文件夹，选择 .minecraft 文件夹将其导入。"
+                    LabEmptyTitle.Text = "还没有游戏版本"
+                    LabEmptyContent.Text = "想玩 CAUMC？在首页「服务器列表」选服即可自动安装。" & vbCrLf & "已有游戏请在左侧点「添加已有文件夹」，选择 .minecraft。"
                     BtnEmptyDownload.Visibility = If(Settings.Get(Of Boolean)("UiHiddenPageDownload") AndAlso Not PageSetupUI.HiddenForceShow, Visibility.Collapsed, Visibility.Visible)
                 End If
             Else

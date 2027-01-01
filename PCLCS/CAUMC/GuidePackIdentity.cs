@@ -6,6 +6,7 @@ namespace PCLCS.CAUMC;
 public sealed class GuidePackSignature {
     public string VersionName { get; set; } = "";
     public string ArchiveRoot { get; set; } = "";
+    [JsonIgnore] internal string GameRoot { get; set; } = "";
     public Dictionary<string, string> Mods { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string Fingerprint { get; set; } = "";
 }
@@ -21,6 +22,7 @@ public static class GuidePackIdentity {
             var root = match.Groups["root"].Value;
             var name = match.Groups["name"].Value;
             JObject json;
+            if (entry.Length > 8 * 1024 * 1024) throw new InvalidDataException("整合包版本信息过大。");
             using (var reader = new StreamReader(entry.Open())) json = JObject.Parse(reader.ReadToEnd());
             if ((string?)json["id"] != name) continue;
             var versionRoot = root + "versions/" + name + "/";
@@ -45,7 +47,8 @@ public static class GuidePackIdentity {
             var modded = json.ToString().IndexOf("forge", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 json.ToString().IndexOf("fabric-loader", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 json.ToString().IndexOf("quilt-loader", StringComparison.OrdinalIgnoreCase) >= 0;
-            versions.Add((new GuidePackSignature { VersionName = name, ArchiveRoot = root, Mods = mods, Fingerprint = Fingerprint(name, mods) },
+            versions.Add((new GuidePackSignature { VersionName = name, ArchiveRoot = root, GameRoot = modsRoot.Substring(0, modsRoot.Length - 5),
+                Mods = mods, Fingerprint = Fingerprint(name, mods) },
                 selected == name ? 0 : hasLocalMods ? 1 : modded ? 2 : 3));
         }
         return versions.OrderBy(v => v.Priority).Select(v => v.Signature).FirstOrDefault();

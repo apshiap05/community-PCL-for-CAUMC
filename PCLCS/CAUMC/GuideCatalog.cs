@@ -22,7 +22,7 @@ public static class GuideCatalog {
     public static GuideDefinition ForPost(int postId) => All.FirstOrDefault(g => g.PostId == postId)
         ?? throw new ArgumentOutOfRangeException(nameof(postId));
 
-    /// <summary>Only the three guide articles are internal navigation; other links retain normal browser behavior.</summary>
+    /// <summary>Routes the server list and the three guides inside the homepage.</summary>
     public static int? ResolvePostId(string href, Uri source) {
         var safe = ArticleParser.SafeUrl(href, source);
         if (string.IsNullOrEmpty(safe)) return null;
@@ -34,7 +34,7 @@ public static class GuideCatalog {
                 .Where(pair => Uri.UnescapeDataString(pair[0]).Equals("post", StringComparison.OrdinalIgnoreCase)).ToList();
             if (values.Count != 1 || values[0].Length != 2 ||
                 !int.TryParse(Uri.UnescapeDataString(values[0][1]), out int id)) return null;
-            return All.Any(g => g.PostId == id) ? id : null;
+            return id == 8 || All.Any(g => g.PostId == id) ? id : null;
         } catch (UriFormatException) { return null; }
     }
 }

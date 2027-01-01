@@ -17,6 +17,22 @@ internal static class LauncherUpdateTests {
         Check(LauncherUpdates.Latest(article, new Version(1, 10, 0, 0)) is null, "相同或更低版本不更新");
         Check(LauncherUpdates.VersionOf("1.3.0") == LauncherUpdates.VersionOf("1.3.0.0"), "三段四段版本号归一化");
         Check(LauncherUpdates.Display("1.3.0.1") == "1.3.0.1", "保留非零修订版本");
+        string Release(string v, bool draft = false, bool preview = false, string repo = LauncherUpdates.Repository) {
+            string asset = "PCL-for-CAUMC-" + v + ".exe";
+            return Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                tag_name = "v" + v, draft, prerelease = preview, assets = new[] {
+                    new { name = asset, browser_download_url = $"https://github.com/{repo}/releases/download/v{v}/{asset}", digest = "sha256:" + new string('b', 64) }
+                }
+            });
+        }
+        var releases = "[" + string.Join(",", new[] {Release("8.0.0", true), Release("7.0.0", preview:true), Release("9.0.0",repo:"other/repo"),
+            Release("1.10.0"), Release("1.9.9"), Release("2.0.0-rc")}) + "]";
+        var github = LauncherUpdates.GitHubRelease(releases, new Version(1,5,0,0));
+        Check(github?.Version == "1.10.0.0" && github.Digest == new string('B', 64), "GitHub 跳过草稿、预发布、测试标签和其他仓库");
+        Check(LauncherUpdates.Choose(latest,github) == latest && latest!.BackupUrl == github!.Url && latest.Digest == github.Digest,
+            "同版官网优先，保留 GitHub 校验值与备用下载地址");
+        Check(LauncherUpdates.Choose(new LauncherRelease { Version="1.5.0" },github)==github && LauncherUpdates.Choose(null,github)==github &&
+              LauncherUpdates.Choose(latest,null)==latest, "任一更新源可独立工作，优先选择较高正式版");
         if (!File.Exists(exe)) throw new FileNotFoundException("请先编译主程序，再运行更新事务测试", exe);
         var version = FileVersionInfo.GetVersionInfo(exe).FileVersion!;
         LauncherUpdates.ValidateExecutable(exe, version);

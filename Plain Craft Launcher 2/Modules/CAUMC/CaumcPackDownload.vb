@@ -5,7 +5,7 @@ Public Module CaumcPackDownload
     Private ReadOnly ImportedLock As New Object()
     Private StartupStarted As Integer
     Friend Property StartupCheck As System.Threading.Tasks.Task = System.Threading.Tasks.Task.CompletedTask
-    Friend Property ExistingVersionPicker As Func(Of IReadOnlyList(Of String), String) = AddressOf PickExistingVersion
+    Friend Property ExistingVersionPicker As Func(Of IReadOnlyList(Of String), String) = Function(Items) PickExistingVersion(Items)
 
     Friend Function GuidePackImported(Address As Uri) As Boolean
         SyncLock ImportedLock
@@ -29,7 +29,7 @@ Public Module CaumcPackDownload
         Return If(Value.StartsWith("$"), Paths.Base & Value.Substring(1), Value)
     End Function
 
-    Private Function VersionExists(VersionPath As String) As Boolean
+    Friend Function VersionExists(VersionPath As String) As Boolean
         If String.IsNullOrWhiteSpace(VersionPath) Then Return False
         Dim Name = Path.GetFileName(VersionPath.TrimEnd("\"c, "/"c))
         Return File.Exists(Path.Combine(VersionPath, Name & ".json"))
@@ -54,6 +54,12 @@ Public Module CaumcPackDownload
         End SyncLock
     End Sub
 
+    Friend Function GuideCandidate(Address As Uri) As String
+        SyncLock ImportedLock
+            Return ExpandVersionPath(CStr(TryCast(ReadBindings()(GuidePackUpdates.Key(Address)), JObject)?("path")))
+        End SyncLock
+    End Function
+
     Friend Sub SelectGuidePack(Address As Uri)
         Dim VersionPath As String
         SyncLock ImportedLock
@@ -70,7 +76,7 @@ Public Module CaumcPackDownload
                     End Sub)
     End Sub
 
-    Private Function KnownGameFolders() As IEnumerable(Of String)
+    Friend Function KnownGameFolders() As IEnumerable(Of String)
         Dim Folders As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {CaumcGameDirectory, McFolderSelected}
         For Each Folder In McFolderList.ToArray()
             Folders.Add(Folder.Location)
@@ -123,7 +129,7 @@ Public Module CaumcPackDownload
         Return Choice
     End Function
 
-    Private Function PickExistingVersion(Candidates As IReadOnlyList(Of String)) As String
+    Friend Function PickExistingVersion(Candidates As IReadOnlyList(Of String), Optional Title As String = "选择已有的模组服版本") As String
         Dim Choice As Integer? = Nothing
         RunInUiWait(Sub()
                         Dim Options As New List(Of IMyRadio)()
@@ -134,7 +140,7 @@ Public Module CaumcPackDownload
                             Radio.LabText.MaxWidth = 420
                             Options.Add(Radio)
                         Next
-                        Choice = MyMsgBoxSelect(Options, "选择已有的模组服版本", "使用此版本", "取消")
+                        Choice = MyMsgBoxSelect(Options, Title, "使用此版本", "取消")
                     End Sub)
         Return If(Choice.HasValue, Candidates(Choice.GetValueOrDefault()), Nothing)
     End Function
@@ -176,16 +182,7 @@ Public Module CaumcPackDownload
                 Try
                     If OldImport IsNot Nothing Then Await WaitForPackTask(OldImport).ConfigureAwait(False)
                     Await CaumcLauncherUpdate.CheckAtStartupAsync().ConfigureAwait(False)
-                    Using Http As New HttpClient With {.Timeout = TimeSpan.FromSeconds(15)}
-                        Await CheckGuidePacksAsync(OldImport, Http,
-                            Function(Update)
-                                Dim Choice = MyMsgBox(
-                                "检索到 CAUMC Mod 服有新整合包 " & Update.FileName & " 发布，是否自动下载并导入？",
-                                "模组服整合包更新", "是，下载并导入", "否，暂不导入", "否，本整合包再不提醒", ForceWait:=True)
-                                If Choice = 3 Then IgnoreGuidePack(Update.Address)
-                                Return System.Threading.Tasks.Task.FromResult(Choice = 1)
-                            End Function).ConfigureAwait(False)
-                    End Using
+                    Await CaumcServers.CheckUpdatesAsync().ConfigureAwait(False)
                 Catch ex As Exception
                     Logger.Warn(ex, "启动时检查模组服整合包失败，下次启动将重试")
                 Finally
@@ -226,12 +223,19 @@ Public Module CaumcPackDownload
 
     Public Function DownloadGuidePack(Address As Uri, Optional DisplayName As String = Nothing, Optional SavedArchive As String = Nothing) As LoaderCombo(Of String)
         If Not PclDataImport.IsPackLink(5, Address) Then Return Nothing
+        If SavedArchive Is Nothing Then
+            Dim Installing = CaumcTaskCenter.Snapshot().FirstOrDefault(Function(Item) (Item.State = "running" OrElse Item.NeedsAttention) AndAlso
+                CStr(Item.Recipe("type")) = "server-install" AndAlso CStr(Item.Recipe("url")) = Address.AbsoluteUri)
+            If Installing IsNot Nothing Then
+                CaumcTaskCenter.OpenTask(Installing.Id)
+                Return Nothing
+            End If
+        End If
         Dim Folder = McFolderSelected
         Dim Key = Folder & "|" & GuidePackUpdates.Key(Address)
         If Active.ContainsKey(Key) Then
-            Hint("这个整合包正在下载或导入，可在下载任务中查看进度", HintType.Blue)
             Dim Existing As LoaderCombo(Of String) = Nothing
-            Active.TryGetValue(Key, Existing)
+            If Active.TryGetValue(Key, Existing) Then CaumcTaskCenter.OpenTask(Existing.RecoveryId)
             Return Existing
         End If
         If SavedArchive Is Nothing Then
@@ -239,7 +243,7 @@ Public Module CaumcPackDownload
                 CStr(Item.Recipe("type")) = "guide-pack" AndAlso CStr(Item.Recipe("url")) = GuidePackUpdates.Key(Address))
             If Pending IsNot Nothing Then
                 CaumcTaskCenter.ResumeTask(Pending.Id)
-                RunInUi(Sub() FrmMain.PageChange(FormMain.PageType.TaskManager))
+                CaumcTaskCenter.OpenTask(Pending.Id)
                 Return Nothing
             End If
         End If
@@ -307,18 +311,22 @@ Public Module CaumcPackDownload
     End Function
 
     Friend Function VersionTaskInfo(VersionPath As String) As String
-        Dim Labels As New List(Of String)()
-        SyncLock ImportedLock
-            If ReadBindings().Properties().Any(Function(Entry) PathUtils.IsSame(ExpandVersionPath(CStr(TryCast(Entry.Value, JObject)?("path"))), VersionPath)) Then Labels.Add("CAUMC 模组服 · 已关联")
-        End SyncLock
+        Dim Labels As New List(Of String)(CaumcServers.Store.LabelsForVersion(VersionPath))
+        If Labels.Count = 0 Then
+            SyncLock ImportedLock
+                If ReadBindings().Properties().Any(Function(Entry) PathUtils.IsSame(ExpandVersionPath(CStr(TryCast(Entry.Value, JObject)?("path"))), VersionPath)) Then Labels.Add("模组服整合包 · 已导入")
+            End SyncLock
+        End If
         Dim Task = CaumcTaskCenter.Snapshot().FirstOrDefault(Function(Item) String.Equals(CStr(Item.Recipe("version"))?.TrimEnd("\"c), VersionPath.TrimEnd("\"c), StringComparison.OrdinalIgnoreCase) OrElse
             String.Equals(CStr(Item.Recipe("request")?("InstanceFolder"))?.TrimEnd("\"c), VersionPath.TrimEnd("\"c), StringComparison.OrdinalIgnoreCase))
-        If Task IsNot Nothing Then Labels.Add(TaskJournal.StateText(Task.State))
+        If Task IsNot Nothing AndAlso (Task.State <> "succeeded" OrElse Labels.Count = 0) Then Labels.Add(TaskJournal.StateText(Task.State))
         Dim SourceFile = Path.Combine(VersionPath, "PCL", "CAUMC-source.json")
         If File.Exists(SourceFile) Then
             Try
                 Dim Source = JObject.Parse(File.ReadAllText(SourceFile))
-                Labels.Add("来源：" & CStr(Source("name")))
+                Dim SourceName = CStr(Source("name"))
+                If Not String.IsNullOrWhiteSpace(SourceName) AndAlso
+                    Not Labels.Any(Function(L) L.StartsWith(SourceName.Trim() & " · ", StringComparison.Ordinal)) Then Labels.Add("来源 " & SourceName.Trim())
             Catch ex As Exception
                 Logger.Warn(ex, "读取整合包来源失败")
             End Try

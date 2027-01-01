@@ -7,6 +7,9 @@ namespace PCLCS.CAUMC;
 public sealed class LauncherRelease {
     public string Version { get; set; } = "";
     public string Url { get; set; } = "";
+    public string BackupUrl { get; set; } = "";
+    public string Page { get; set; } = LauncherUpdates.Source.AbsoluteUri;
+    public string Digest { get; set; } = "";
     [JsonIgnore] public Version Number => LauncherUpdates.VersionOf(Version);
 }
 
@@ -42,6 +45,64 @@ public static class LauncherUpdates {
         Visit(article.Nodes);
         return best;
     }
+    public const string Repository = "apshiap05/community-PCL-for-CAUMC";
+    private const string GitHub = "https://github.com/" + Repository + "/releases/";
+    public static LauncherRelease? GitHubRelease(string data, Version current) {
+        LauncherRelease? best = null;
+        foreach (var entry in JArray.Parse(data).OfType<JObject>()) {
+            if ((bool?)entry["draft"] == true || (bool?)entry["prerelease"] == true) continue;
+            var tag = (string?)entry["tag_name"] ?? "";
+            if (!Regex.IsMatch(tag,@"^v\d+\.\d+\.\d+(?:\.\d+)?$") || !Version.TryParse(tag.Substring(1),out _)) continue;
+            var version=VersionOf(tag.Substring(1));
+            if(version<=current || (best!=null && best.Number>=version)) continue;
+            var expected = FileName(version.ToString());
+            var url = GitHub+"download/"+tag+"/"+expected;
+            var asset = (entry["assets"] as JArray)?.OfType<JObject>().FirstOrDefault(a=>
+                (string?)a["name"]==expected && (string?)a["browser_download_url"]==url);
+            if (asset==null) continue;
+            var digest = (string?)asset["digest"] ?? "";
+            best = new() { Version=version.ToString(4),Url=url,Page=GitHub+"tag/"+tag,
+                Digest=Regex.IsMatch(digest,@"^sha256:[a-fA-F0-9]{64}$") ? digest.Substring(7).ToUpperInvariant() : "" };
+        }
+        return best;
+    }
+    public static LauncherRelease? Choose(LauncherRelease? site, LauncherRelease? github) {
+        if (site==null || (github!=null && github.Number>site.Number)) return github;
+        if (github!=null && github.Number==site.Number && site.Url!=github.Url) {
+            site.BackupUrl=github.Url;
+            site.Digest=github.Digest;
+        }
+        return site;
+    }
+
+    public static async Task<LauncherRelease?> CheckAsync(System.Net.Http.HttpClient http, string cache, Version current) {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        async Task<LauncherRelease?> Website() {
+            var article = await new ArticleClient(http,cache,Source).RefreshAsync(timeout.Token).ConfigureAwait(false);
+            return Latest(article,current);
+        }
+        async Task<LauncherRelease?> Releases() {
+            using var req=new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get,
+                "https://api.github.com/repos/"+Repository+"/releases?per_page=30");
+            req.Headers.UserAgent.ParseAdd("PCL-for-CAUMC/"+Display(current.ToString()));
+            using var response = await http.SendAsync(req,System.Net.Http.HttpCompletionOption.ResponseHeadersRead,timeout.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            using var input=await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var buffer=new MemoryStream();
+            var bytes=new byte[16384];
+            int n;
+            while((n=await input.ReadAsync(bytes,0,bytes.Length,timeout.Token).ConfigureAwait(false))>0) {
+                if(buffer.Length+n>4*1024*1024) throw new InvalidDataException("GitHub 响应过大。");
+                buffer.Write(bytes,0,n);
+            }
+            return GitHubRelease(Encoding.UTF8.GetString(buffer.ToArray()),current);
+        }
+        var web=Website(); var git=Releases();
+        try { await Task.WhenAll(web,git).ConfigureAwait(false); }
+        catch (Exception) when(web.Status==TaskStatus.RanToCompletion || git.Status==TaskStatus.RanToCompletion) { }
+        return Choose(web.Status==TaskStatus.RanToCompletion ? web.Result : null,git.Status==TaskStatus.RanToCompletion ? git.Result : null);
+    }
+
     public static string Hash(string file) {
         using var sha = SHA256.Create();
         using var stream = File.OpenRead(file);
@@ -120,9 +181,14 @@ public sealed class LauncherUpdateTransaction {
             File.Copy(Package, Replacement, true);
             if (LauncherUpdates.Hash(Replacement) != Sha256) throw new InvalidDataException("复制更新文件时校验失败。");
             if (renamed) {
-                File.Move(Target, Backup);
-                try { File.Move(Replacement, InstalledTarget); }
-                catch { File.Move(Backup, Target); throw; }
+                // Commit the verified new name before removing the old one. At every
+                // step there is a runnable EXE, even if Windows shuts down mid-update.
+                File.Move(Replacement, InstalledTarget);
+                try { File.Move(Target, Backup); }
+                catch {
+                    if (LauncherUpdates.Hash(InstalledTarget) == Sha256) File.Delete(InstalledTarget);
+                    throw;
+                }
             } else File.Replace(Replacement, Target, Backup);
             replaced = true;
             Status = "installed"; Save(file);
@@ -132,8 +198,9 @@ public sealed class LauncherUpdateTransaction {
             Error = ex.Message;
             if (replaced) {
                 if (renamed) {
-                    File.Delete(InstalledTarget);
                     File.Move(Backup, Target);
+                    if (File.Exists(InstalledTarget) && LauncherUpdates.Hash(InstalledTarget) == Sha256)
+                        File.Delete(InstalledTarget);
                 } else {
                     File.Copy(Backup, Replacement, true);
                     File.Replace(Replacement, Target, null);

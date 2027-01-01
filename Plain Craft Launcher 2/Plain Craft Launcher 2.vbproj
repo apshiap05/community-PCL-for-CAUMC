@@ -221,6 +221,9 @@
     <Compile Include="Modules\CAUMC\CaumcGlassEffect.vb" />
     <Compile Include="Modules\CAUMC\CaumcPhotoBackdrop.vb" />
     <Compile Include="Modules\CAUMC\CaumcHomepage.vb" />
+    <Compile Include="Modules\CAUMC\CaumcServers.vb" />
+    <Compile Include="Modules\CAUMC\CaumcServerInstall.vb" />
+    <Compile Include="Modules\CAUMC\CaumcServerPage.vb" />
     <Compile Include="Modules\CAUMC\CaumcGuideImage.vb" />
     <Compile Include="Modules\CAUMC\CaumcSmoke.vb" />
     <Compile Include="Modules\CAUMC\CaumcRegression.vb" />

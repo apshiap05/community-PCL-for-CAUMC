@@ -5,6 +5,8 @@ Imports System.Windows.Navigation
 
 ' Explicit developer-only entry point; uses its own registry namespace and working folder.
 Public Module CaumcSmoke
+    Friend ReadOnly RegistryName As String = "PCLForCAUMCTest-" & Guid.NewGuid().ToString("N")
+
     Public Function Run() As Integer
         Dim Results As New List(Of String)
         Try
@@ -78,7 +80,7 @@ Public Module CaumcSmoke
             FrmLaunchLeft.RefreshPage(False, False)
             Check(Settings.Get(Of McLoginType)("LoginType") = McLoginType.Auth, "默认 CAU 登录", Results)
             Check(PageLoginAuth.GetLoginData().BaseUrl = CaumcApiRoot & "/authserver", "默认认证地址", Results)
-            Check(McInstanceSelected Is Nothing AndAlso FrmLoginAuth.BtnLogin.IsEnabled AndAlso FrmLoginAuth.BtnLogin.Text = "登录 CAU 皮肤站", "未安装游戏时即可使用独立 CAU 登录入口", Results)
+            Check(McInstanceSelected Is Nothing AndAlso FrmLoginAuth.BtnLogin.IsEnabled AndAlso FrmLoginAuth.BtnLogin.Text = "登录 CAU 账号", "未安装游戏时即可使用独立 CAU 登录入口", Results)
             Settings.Set("CaumcLoginChoice", 5)
             FrmLaunchLeft.RefreshPage(False, False)
             Check(Settings.Get(Of McLoginType)("LoginType") = McLoginType.Ms, "可切换微软登录", Results)
@@ -125,9 +127,11 @@ Public Module CaumcSmoke
             RunStartupPackTests(Results)
             RunPackBindingTests(Results)
             RunTaskCenterTests(Results)
+            RunRateLimitTests(Results)
             If File.Exists(Paths.Base & "launcher-update.exe") Then RunLauncherUpdateTests(Results)
             If File.Exists(Paths.Base & "curseforge-live-tests") Then RunCurseForgeLiveTests(Results)
             Results.Add("PASS 单 EXE 内嵌依赖装载")
+            If File.Exists(Paths.Base & "server-install-test") Then RunServerIntegration(Results)
             RunModpackIntegration(Results)
             CaumcRegression.RunFabric(Results)
             CaumcRegression.RunOnlineModUpdate(Results)
@@ -139,7 +143,7 @@ Public Module CaumcSmoke
             File.WriteAllLines(Paths.Base & "selftest-result.txt", Results, New UTF8Encoding(False))
             Return 1
         Finally
-            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree("Software\PCLForCAUMCTest", False)
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree("Software\" & RegistryName, False)
         End Try
     End Function
 
@@ -185,6 +189,97 @@ Public Module CaumcSmoke
         CaumcTaskCenter.PreserveBeforeExit()
     End Sub
 
+    Private Sub RunRateLimitTests(Results As List(Of String))
+        Dim Loopback As New Uri(New Uri(File.ReadAllText(Paths.Base & "auth-test-url.txt")), "/")
+        Dim Backup = New UriBuilder(Loopback) With {.Host = "localhost", .Path = "/backup.bin"}
+        Check(Not NetFile.CanSplit(New Uri("https://edge.forgecdn.net/files/test.jar"), {"bytes"}) AndAlso
+            Not NetFile.CanSplit(New Uri("https://mediafilez.forgecdn.net/files/test.jar"), {"bytes"}) AndAlso
+            Not NetFile.CanSplit(Loopback, {"none"}) AndAlso NetFile.CanSplit(Loopback, {"bytes"}),
+            "官方 CDN 和未声明分段的下载源不追加请求，支持 Range 的其他来源仍可多线程", Results)
+        Dim Work = System.Threading.Tasks.Task.Run(Sub()
+            For Each Fixture In {"unknown-size", "no-range", "truncated", "wrong-range", "invalid"}
+                Dim Target = Paths.Base & "task-fixture\" & Fixture & ".bin"
+                Dim First = New Uri(Loopback, Fixture & ".bin").AbsoluteUri
+                Dim Urls = If(Fixture = "truncated" OrElse Fixture = "wrong-range", {First, New Uri(Loopback, "valid.bin").AbsoluteUri}, {First})
+                Dim Source As New NetFile(Urls, Target)
+                If Fixture = "invalid" Then
+                    File.WriteAllText(Target, "previous-version")
+                    Source.Check = New FileChecker With {.ActualSize = 131072, .Hash = New String("0"c, 64)}
+                End If
+                Dim Loader As New LoaderDownload("验证下载完整性", {Source})
+                Loader.Start()
+                Dim UntilTime = DateTime.UtcNow.AddSeconds(16)
+                While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
+                    If DateTime.UtcNow > UntilTime Then Loader.Cancel() : Throw New TimeoutException("文件校验超时 " & Fixture)
+                    Thread.Sleep(25)
+                End While
+                If Fixture = "invalid" Then
+                    Check(Loader.State = LoadState.Failed AndAlso File.ReadAllText(Target) = "previous-version",
+                        "所有下载源校验失败时保留原有文件", Results)
+                Else
+                    Check(Loader.State = LoadState.Finished AndAlso New FileInfo(Target).Length = If(Fixture = "unknown-size" OrElse Fixture = "no-range", 2097152, 131072) AndAlso
+                        File.ReadAllBytes(Target).All(Function(Value) Value = AscW("Q"c)),
+                        If(Fixture = "truncated", "连接提前结束后切换备用源", If(Fixture = "wrong-range", "拒绝错误分段后使用完整来源", If(Fixture = "no-range", "未声明分段的来源只请求一次", "大小未知的文件可流式下载"))), Results)
+                    If Fixture = "no-range" Then Check(Source.Threads.Count() = 1 AndAlso Source.Sources(0).Ex Is Nothing, "完整下载期间不因额外分段触发 404", Results)
+                    If Fixture = "unknown-size" Then Check(Source.Threads.Temp IsNot Nothing AndAlso Not File.Exists(Source.Threads.Temp),
+                        "未知长度响应写入临时文件并在完成后清理", Results)
+                End If
+                UntilTime = DateTime.UtcNow.AddSeconds(2)
+                While NetManager.Tasks.Contains(Loader) AndAlso DateTime.UtcNow < UntilTime
+                    Thread.Sleep(25)
+                End While
+                Check(Not NetManager.Tasks.Contains(Loader), "已结束的下载不再参与进度轮询 " & Fixture, Results)
+            Next
+            Dim SharedTarget = Paths.Base & "task-fixture\shared-download.bin"
+            Dim SharedUrl = New Uri(Loopback, "task-large.bin?shared").AbsoluteUri
+            Dim OriginalTask As New LoaderDownload("共享下载甲", {New NetFile({SharedUrl}, SharedTarget)})
+            Dim Second As New LoaderDownload("共享下载乙", {New NetFile({SharedUrl}, SharedTarget, New FileChecker With {.ActualSize = 4194304})})
+            Dim Mismatched As New LoaderDownload("共享下载异版", {New NetFile({SharedUrl}, SharedTarget, New FileChecker With {.ActualSize = 12345})})
+            OriginalTask.Start()
+            Dim Deadline = DateTime.UtcNow.AddSeconds(20)
+            While OriginalTask.Files.First().DownloadDone < 1024 AndAlso DateTime.UtcNow < Deadline
+                Thread.Sleep(10)
+            End While
+            Second.Start()
+            Mismatched.Start()
+            While OriginalTask.Files.First().Tasks.Count < 3 AndAlso DateTime.UtcNow < Deadline
+                Thread.Sleep(10)
+            End While
+            Check(OriginalTask.Files.First() Is Second.Files.First() AndAlso OriginalTask.Files.First() Is Mismatched.Files.First(),
+                  "同一文件并行请求共享下载", Results)
+            OriginalTask.Cancel()
+            While (Second.State = LoadState.Loading OrElse Mismatched.State = LoadState.Loading) AndAlso DateTime.UtcNow < Deadline
+                Thread.Sleep(25)
+            End While
+            Check(OriginalTask.State = LoadState.Canceled AndAlso Second.State = LoadState.Finished AndAlso File.ReadAllBytes(SharedTarget).All(Function(B) B = AscW("Q"c)),
+                "取消共享下载的一方不影响另一方完成", Results)
+            Check(Mismatched.State = LoadState.Failed AndAlso New FileInfo(SharedTarget).Length = 4194304, "共享文件仍按各任务的大小与哈希独立校验", Results)
+            Dim Unregistered As New LoaderDownload("尚未注册的下载", {New NetFile({SharedUrl}, SharedTarget & ".new")})
+            Dim Before = NetManager.FileRemain
+            Unregistered.Cancel()
+            Check(NetManager.FileRemain = Before, "任务未注册即取消时剩余文件数不变", Results)
+
+            For Each Expected In {"backup", "retried"}
+                Dim Target = Paths.Base & "task-fixture\" & Expected & ".bin"
+                Dim Urls = If(Expected = "backup", {New Uri(Loopback, "limited.bin").AbsoluteUri, Backup.Uri.AbsoluteUri},
+                                                     {New Uri(Loopback, "retry.bin").AbsoluteUri})
+                Dim Source As New NetFile(Urls, Target)
+                Dim Loader As New LoaderDownload("验证限流与备用源", {Source})
+                Loader.Start()
+                Dim UntilTime = DateTime.UtcNow.AddSeconds(12)
+                While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
+                    If DateTime.UtcNow > UntilTime Then Loader.Cancel() : Throw New TimeoutException("限流重试超时")
+                    Thread.Sleep(25)
+                End While
+                Check(Loader.State = LoadState.Finished AndAlso File.ReadAllText(Target) = Expected AndAlso
+                    TypeOf Source.Sources(0).Ex Is HttpRequestCodeException,
+                    If(Expected = "backup", "下载源返回 429 后改用可用备用源", "仅有单一下载源时遵守 Retry-After 再恢复"), Results)
+            Next
+        End Sub)
+        PumpUntilComplete(Work)
+        Work.GetAwaiter().GetResult()
+    End Sub
+
     Private Sub RunCurseForgeLiveTests(Results As List(Of String))
         Dim Operation = System.Threading.Tasks.Task.Run(Sub()
             Dim Search = NetRequestByClient("https://api.curseforge.com/v1/mods/search?gameId=432&classId=6&pageSize=1", RequireJson:=True).DeserializeJson(Of JObject)()
@@ -199,7 +294,7 @@ Public Module CaumcSmoke
             Dim Loader As New LoaderCombo(Of String)("CurseForge 官方下载验证", {New LoaderDownload("下载真实 Mod 文件", {
                 New NetFile({Download}, Target, New FileChecker With {.ActualSize = Version.Size, .Hash = Version.Hash})})})
             Loader.Start() : LoaderTaskbarAdd(Loader)
-            Dim Deadline = DateTime.UtcNow.AddSeconds(60)
+            Dim Deadline = DateTime.UtcNow.AddMinutes(5)
             While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
                 If DateTime.UtcNow > Deadline Then Loader.Cancel() : Throw New TimeoutException("CurseForge 文件下载验证超时")
                 Thread.Sleep(30)
@@ -446,6 +541,13 @@ Public Module CaumcSmoke
             Check(Record.Kind = "启动器更新" AndAlso Record.State = "succeeded", "真实 EXE 通过原生下载器下载并记入任务中心", Results)
             Dim Ready = CaumcLauncherUpdate.ReadReady()
             Check(Ready IsNot Nothing AndAlso File.Exists(CStr(Ready("archive"))), "下载完成保留已校验的 EXE 等待重启确认", Results)
+            Dim TasksPage As New PageSpeedRight()
+            TasksPage.RefreshTasks()
+            Dim UpdateCard = TasksPage.PanMain.Children.OfType(Of MyCard)().Single(Function(Card) CStr(Card.Tag) = Record.Id)
+            TasksPage.FilterPending.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
+            TasksPage.FilterPending.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
+            Check(TasksPage.FilterPending.ColorType = MyButton.ColorState.Highlight AndAlso UpdateCard.Visibility = Visibility.Visible,
+                "已下载待安装的更新列在待处理中", Results)
             Dim RecoveryPath = Paths.Base & "PCL\Updates\" & Guid.NewGuid().ToString("N") & ".exe"
             Dim Recipe = CType(Ready.DeepClone(), JObject)
             Recipe("archive") = RecoveryPath
@@ -683,6 +785,214 @@ Public Module CaumcSmoke
         End Try
     End Sub
 
+    Private Sub RunServerIntegration(Results As List(Of String))
+        Dim Requested = File.ReadAllText(Paths.Base & "server-install-test").Split(","c)
+        Dim Servers = ServerCatalog.Read(New ArticleSnapshot With {.Source = ServerCatalog.Source.AbsoluteUri,
+            .Nodes = ArticleParser.Parse(File.ReadAllText(Paths.Base & "servers.html"), ServerCatalog.Source)})
+        McFolderSelected = CaumcGameDirectory
+        Dim Original = McInstanceSelected
+        Dim Previous = ReadIni(CaumcGameDirectory & "PCL.ini", "Version")
+        Dim OldPresenter = CaumcTaskCenter.FailurePresenter
+        CaumcTaskCenter.FailurePresenter = Sub(Item) File.WriteAllText(Paths.Base & "server-error.txt", Item.Error)
+        Try
+            For Each Server In Servers.Where(Function(S) Requested.Contains(S.Address))
+                Dim Job As LoaderCombo(Of String) = Nothing
+                If Server.FullPack AndAlso File.Exists(Paths.Base & "server-resume-fixture.txt") Then
+                    CheckServerResume(Server, Results)
+                Else
+                    Job = CaumcServerInstall.Start(Server, False, True)
+                    WaitServerInstall(Job)
+                End If
+                Dim Entry = CaumcServers.Store.Get(Server)
+                Dim Instance = CaumcServers.LoadVersion(Entry.Folder)
+                Dim Manifest = CaumcServers.Store.ReadManifest(Server.RevisionKey)
+                Check(Entry.Current(Server) AndAlso Not Entry.Bound AndAlso CaumcServers.Accepts(Server, Manifest, Instance),
+                      Server.Name & " 安装完成且在首次直连前未订阅更新", Results)
+                Check(PathUtils.IsSame(Instance.PathIndie, Instance.PathVersion) AndAlso File.Exists(Instance.PathVersion & Instance.Name & ".jar"),
+                      Server.Name & " 有独立游戏目录和主 JAR", Results)
+                If Server.HasResource Then
+                    Dim Fast = Manifest.Inspect(Instance.PathIndie, False, Nothing, True)
+                    Check(Fast.HashedFiles = 0 AndAlso Not Fast.MetadataChanged AndAlso Not Fast.HasChanges, Server.Name & " 直连前不重复读取未变化的文件内容", Results)
+                    Dim Report = Manifest.Inspect(Instance.PathIndie, True)
+                    Check(Report.Missing.Count = 0 AndAlso Not Report.HasChanges, Server.Name & " 实际安装包逐项比对通过", Results)
+                    If Server.FullPack Then
+                        Check(Instance.Version.VanillaName = "1.20.1" AndAlso Instance.Version.ModLoaderVersions(ModLoaders.Forge) = "47.4.28" AndAlso
+                            File.Exists(Instance.PathIndie & "options.txt") AndAlso File.Exists(Instance.PathIndie & "servers.dat") AndAlso
+                            Not File.Exists(Instance.PathIndie & "Plain Craft Launcher.exe"), "轮换服保留包内配置且不释放附带启动器", Results)
+                        Dim NextSeason = JObject.FromObject(Server).ToObject(Of CommunityServer)()
+                        NextSeason.Revision &= "-next"
+                        Check(Not CaumcServers.Candidates(NextSeason, Manifest, True).Any(Function(F) PathUtils.IsSame(F, Entry.Folder)) AndAlso
+                            Not CaumcServers.Candidates(NextSeason, Manifest, False).Any(Function(F) PathUtils.IsSame(F, Entry.Folder)),
+                            "轮换服换季后，即使所需 Mod 相同也不会将上一期目录当作新包", Results)
+                    Else
+                        Dim Jar = Manifest.Files.First(Function(F) F.Path.EndsWith(".jar"))
+                        Dim Target = ServerManifest.SafeFile(Instance.PathIndie, Jar.Path)
+                        Dim Local = File.ReadAllText(Paths.Base & "server-repair-source.txt")
+                        File.Delete(Target)
+                        Dim Extra = Path.Combine(Instance.PathIndie, "mods", "user-added.jar")
+                        File.WriteAllText(Extra, "unchanged")
+                        Job = CaumcServerInstall.Start(Server, False, False, Repair:=Entry.Folder, Local:=Local)
+                        WaitServerInstall(Job)
+                        Check(File.Exists(Target) AndAlso File.ReadAllText(Extra) = "unchanged" AndAlso File.Exists(Local) AndAlso
+                            Manifest.Inspect(Instance.PathIndie, True).Missing.Count = 0, "修复只补缺少的 Mod，保留个人文件和自选包", Results)
+                        File.Delete(Target)
+                        CheckManualSupply(Server, Entry, Local, Target, Extra, Results)
+                    End If
+                Else
+                    Check(Instance.Version.ModLoaderVersions.Count = 0, "建筑服首次按纯原版安装", Results)
+                End If
+                Try
+                    StartTemporaryLaunch(Instance)
+                    Check(McInstanceSelected Is Instance AndAlso ReadIni(CaumcGameDirectory & "PCL.ini", "Version") = Previous,
+                          Server.Name & " 临时启动不写普通选择", Results)
+                Finally
+                    EndTemporaryLaunch()
+                End Try
+                Dim Options = CaumcServers.DirectLaunchOptions(Server, Instance, "")
+                Check(Options.Instance Is Instance AndAlso Options.ServerIp = Server.Address AndAlso
+                      CaumcServers.Store.LabelsForVersion(Entry.Folder).Contains(Server.Name & " · 已选用") AndAlso Not CaumcServers.Store.Get(Server).Bound,
+                      Server.Name & " 直连参数与目标服一致，准备完成不会误发订阅", Results)
+                If Not Server.HasResource AndAlso Server.Address = "campus.caumc.cn" AndAlso File.Exists(Paths.Base & "launch-offline-test") Then
+                    RunOfflineInstance(Instance, Server.Name, "", Results, Options)
+                Else
+                    Options.OnServerStarted.Invoke()
+                End If
+                Check(CaumcServers.Store.Get(Server).Bound AndAlso CaumcServers.Store.LabelsForVersion(Entry.Folder).Contains(Server.Name & " · 已关联"),
+                      Server.Name & " 成功启动回调保存关联", Results)
+                Check(McInstanceSelected Is Original AndAlso PathUtils.IsSame(McFolderSelected, CaumcGameDirectory) AndAlso
+                      Not HasTemporaryLaunch AndAlso ReadIni(CaumcGameDirectory & "PCL.ini", "Version") = Previous,
+                    Server.Name & " 临时启动结束后恢复原来的游戏", Results)
+                File.WriteAllLines(Paths.Base & "server-integration.txt", Results.Skip(Math.Max(Results.Count - 10, 0)))
+            Next
+        Finally
+            CaumcTaskCenter.FailurePresenter = OldPresenter
+        End Try
+    End Sub
+
+    ' Recreate an interrupted job with the real package and one half-downloaded Mod.
+    ' The loopback endpoint only accepts a Range for the exact missing half.
+    Private Sub CheckServerResume(Server As CommunityServer, Results As List(Of String))
+        Dim Fixture = File.ReadAllText(Paths.Base & "server-resume-fixture.txt")
+        Dim Root = Paths.Base & "PCL\Tasks\Packages"
+        Dim Key = Guid.NewGuid().ToString("N"), Attempt = Guid.NewGuid().ToString("N")
+        Dim WorkPath = ServerPackages.OpenWorkFolder(CaumcGameDirectory, Attempt, False)
+        Dim DownloadPath = ServerPackages.OpenWorkFolder(Root, Key, True)
+        Dim Archive = Path.Combine(Root, Key & ".zip")
+        File.Copy(Path.Combine(Fixture, "game.zip"), Archive)
+        Dim Manifest = ServerPackages.Prepare(Server, Archive, Path.Combine(WorkPath, "files"))
+        Dim Files = Manifest.Files.Where(Function(F) F.Download.Count > 0).OrderBy(Function(F) F.Size).ToList()
+        Dim TaskInfo As New TaskRecord With {.Name = "准备 " & Server.Name, .State = "interrupted", .Progress = 0.4,
+            .Recipe = New JObject From {{"type", "server-install"}, {"server", JObject.FromObject(Server)}, {"url", Server.Resource},
+                {"folder", McFolderSelected}, {"archive", Archive}, {"local", ""}, {"repair", ""}, {"newCopy", True},
+                {"pick", False}, {"packageId", Key}, {"attempt", Attempt}}}
+        Dim Endpoint As New Uri(New Uri(File.ReadAllText(Paths.Base & "auth-test-url.txt")), "/partial-mod.jar")
+        Dim Half As Integer = 0
+        For Each Part In Files
+            Dim Source = Path.Combine(Fixture, "resume", Path.GetFileName(Part.Path))
+            Dim Destination = ServerManifest.SafeFile(DownloadPath, Part.Path)
+            Dim Spec As New DownloadSpec With {.Path = Destination, .Hash = Part.Hash, .ActualSize = Part.Size, .Urls = {Endpoint.AbsoluteUri}}
+            If Spec.Checker().Check(Source) IsNot Nothing Then Throw New IOException("回归样本不匹配：" & Part.Path)
+            Directory.CreateDirectory(Path.GetDirectoryName(Destination))
+            If Part Is Files(0) Then
+                File.Copy(Source, Paths.Base & "server-dependency.bin")
+                Dim Buffer = File.ReadAllBytes(Source)
+                Half = Buffer.Length \ 2
+                Dim Saved = DownloadCheckpoint.Open(Paths.Base & "PCL\Tasks\Downloads", Destination)
+                Saved.Begin(Buffer.Length, "", Part.Hash)
+                Saved.Write(0, Buffer, Half)
+                Saved.Flush()
+            Else
+                File.Copy(Source, Destination)
+            End If
+            TaskInfo.Downloads.Add(Spec)
+        Next
+        CaumcTaskCenter.SeedForTests(TaskInfo)
+        CaumcTaskCenter.ReloadForTests()
+        Check(CaumcServers.PendingTaskFor(Server)?.Id = TaskInfo.Id, "中断中的整合包与进服入口共用任务记录", Results)
+        CaumcTaskCenter.ResumeTask(TaskInfo.Id)
+        Dim Waiting = System.Threading.Tasks.Task.Run(Sub()
+            Dim Deadline = DateTime.UtcNow.AddMinutes(18)
+            Do
+                Dim State = CaumcTaskCenter.Snapshot().Single(Function(T) T.Id = TaskInfo.Id)
+                File.WriteAllText(Paths.Base & "server-progress.txt", State.Stage & " " & State.Progress.ToString("P1"))
+                If State.State = "succeeded" Then Exit Do
+                If State.State <> "running" Then Throw New IOException(State.State & " " & State.Error)
+                If DateTime.UtcNow > Deadline Then Throw New TimeoutException("恢复整合包安装超时")
+                Thread.Sleep(300)
+            Loop
+        End Sub)
+        PumpUntilComplete(Waiting)
+        Waiting.GetAwaiter().GetResult()
+        PumpUntilComplete(System.Threading.Tasks.Task.Delay(400))
+        Check(Half > 0 AndAlso File.ReadAllText(Paths.Base & "server-dependency-range.txt") = Half.ToString(),
+              "恢复轮换服整合包时仅请求未完成 Mod 的后半段", Results)
+        Check(Not Directory.Exists(WorkPath) AndAlso Not Directory.Exists(DownloadPath) AndAlso Not File.Exists(Archive) AndAlso
+            File.Exists(Path.Combine(Fixture, "game.zip")), "恢复成功清理解压目录、临时包和 Mod 缓存，保留原包", Results)
+    End Sub
+
+    ' Exercise the actual selection and repair dialogs using the isolated test version.
+    Private Sub CheckManualSupply(Server As CommunityServer, Entry As ServerEntry, Local As String, Target As String,
+                                  Extra As String, Results As List(Of String))
+        Dim Chosen = False, Confirmed = False
+        Dim Timer As New Windows.Threading.DispatcherTimer With {.Interval = TimeSpan.FromMilliseconds(100)}
+        Dim Before = Directory.GetDirectories(Path.Combine(CaumcGameDirectory, "versions")).Length
+        AddHandler Timer.Tick, Sub()
+            MyMsgBoxTick()
+            Dim Panel = FrmMain.PanMsg
+            Dim Picker = Panel.Children.OfType(Of MyMsgSelect)().FirstOrDefault()
+            If Picker IsNot Nothing Then
+                Dim Item = Picker.PanSelection.Children.OfType(Of MyRadioBox)().FirstOrDefault(
+                    Function(R) R.ToolTip IsNot Nothing AndAlso PathUtils.IsSame(CStr(R.ToolTip), Entry.Folder))
+                If Item IsNot Nothing AndAlso Picker.Btn1.Text = "使用此版本" Then
+                    Item.SetChecked(True, True)
+                    Chosen = Picker.Btn1.IsEnabled
+                    If Chosen Then Picker.Btn1_Click() Else Picker.Btn2_Click()
+                Else
+                    Picker.Btn2_Click()
+                End If
+                Panel.Children.Remove(Picker)
+                Return
+            End If
+            Dim Dialog = Panel.Children.OfType(Of MyMsgText)().FirstOrDefault()
+            If Dialog Is Nothing Then Return
+            If Chosen AndAlso Dialog.Btn1.Text = "只补缺失" AndAlso Dialog.Btn2.Text = "另装完整版本" AndAlso
+                Dialog.LabCaption.Text.Contains(Path.GetFileName(Target)) AndAlso Dialog.LabCaption.Text.Contains(Path.GetFileName(Extra)) Then
+                Confirmed = True
+                Dialog.Btn1_Click()
+            ElseIf Dialog.Btn3.Text = "取消" Then
+                Dialog.Btn3_Click()
+            Else
+                Dialog.Btn2_Click()
+            End If
+            Panel.Children.Remove(Dialog)
+        End Sub
+        Try
+            Timer.Start()
+            WaitServerInstall(CaumcServerInstall.Start(Server, False, False, Local:=Local, PickManually:=True))
+        Finally
+            Timer.Stop()
+        End Try
+        Check(Chosen AndAlso Confirmed AndAlso File.Exists(Target) AndAlso File.ReadAllText(Extra) = "unchanged" AndAlso
+            Directory.GetDirectories(Path.Combine(CaumcGameDirectory, "versions")).Length = Before AndAlso
+            PathUtils.IsSame(Entry.Folder, CaumcServers.Store.Get(Server).Folder),
+            "手动选择已有版本后列出缺失和额外 Mod，确认只补缺失，不另装副本", Results)
+    End Sub
+
+    Private Sub WaitServerInstall(Job As LoaderCombo(Of String))
+        Dim Operation = System.Threading.Tasks.Task.Run(Sub()
+            Dim Deadline = DateTime.UtcNow.AddMinutes(15)
+            While Job.State = LoadState.Loading OrElse Job.State = LoadState.Waiting
+                Dim Item = CaumcTaskCenter.Snapshot().FirstOrDefault(Function(T) T.Id = Job.RecoveryId)
+                File.WriteAllText(Paths.Base & "server-progress.txt", Job.Name & " " & Job.Progress.ToString("P1") & " " & Item?.Stage)
+                If DateTime.UtcNow > Deadline Then Job.Cancel() : Throw New TimeoutException("服务器安装超时")
+                Thread.Sleep(500)
+            End While
+            If Job.State <> LoadState.Finished Then Throw New IOException("服务器安装失败 " & Job.Name & " " & Job.State.ToString(), Job.Error)
+        End Sub)
+        PumpUntilComplete(Operation)
+        Operation.GetAwaiter().GetResult()
+    End Sub
+
     Private Sub RunModpackIntegration(Results As List(Of String))
         Dim Pack = Paths.Base & "modpack-under-test.zip"
         If Not File.Exists(Pack) Then Return
@@ -736,11 +1046,27 @@ Public Module CaumcSmoke
         CaumcLogout()
         FrmLaunchLeft.RefreshPage(False, False)
         Page.ComboName.Text = "wrong-password"
+        Settings.Set("LoginAuthEmail", "wrong-password¨other-account")
+        Settings.Set("LoginAuthPass", "local-test-password¨other-password")
+        For Attempt As Integer = 1 To 4
+            Page.TextPass.Password = "local-test-password"
+            Login = Page.LoginAsync()
+            PumpUntilComplete(Login)
+            Login.GetAwaiter().GetResult()
+            Check(Page.TextStatus.Text = "登录失败，账号或密码有误，请重新输入。" AndAlso Page.ComboName.Text = "wrong-password" AndAlso
+                  Page.ComboName.IsEnabled AndAlso Page.TextPass.IsEnabled AndAlso Page.TextPass.Password.Length = 0 AndAlso
+                  McLoginAuthLoader.State = LoadState.Failed AndAlso Settings.Get(Of String)("CacheAuthAccess") = "",
+                  "输错密码后保留账号、清空密码并恢复输入，第 " & Attempt & " 次", Results)
+        Next
+        Check(Settings.Get(Of String)("LoginAuthPass") = "¨other-password", "登录失败只清除该账号的过期密码", Results)
+        Page.ComboName.Text = "delayed"
         Page.TextPass.Password = "local-test-password"
         Login = Page.LoginAsync()
+        Dim CancelNow = Page.LoginAsync()
         PumpUntilComplete(Login)
         Login.GetAwaiter().GetResult()
-        Check(Page.TextStatus.Text.Contains("登录失败") AndAlso Page.ComboName.IsEnabled AndAlso Settings.Get(Of String)("CacheAuthAccess") = "", "独立登录失败显示错误并恢复输入", Results)
+        Check(Not Page.IsLoginPending AndAlso Page.TextStatus.Text.Contains("取消") AndAlso McLoginAuthLoader.State = LoadState.Canceled AndAlso
+              Settings.Get(Of String)("CacheAuthAccess") = "", "刚点击登录就取消，不重新发起认证", Results)
         Page.ComboName.Text = "delayed"
         Page.TextPass.Password = "local-test-password"
         Login = Page.LoginAsync()
@@ -786,14 +1112,22 @@ Public Module CaumcSmoke
         Dim Panel As New StackPanel()
         Dim Handler As New GuideTestHandler()
         Using Http As New HttpClient(Handler)
-            Dim Load = CaumcHomepage.SelectGuide(Panel, 2, Http)
+            Dim Load = CaumcHomepage.SelectGuide(Panel, 8, Http)
+            PumpUntilComplete(Load)
+            Load.GetAwaiter().GetResult()
+            Dim Rows = Panel.Children.OfType(Of StackPanel)().Single(Function(Child) Child.Name = "CaumcServerList").Children.OfType(Of MyCard).ToList()
+            Check(SelectedGuide(Panel) = 8 AndAlso Rows.Select(Function(Row) CStr(Row.Tag)).SequenceEqual({"caumc.cn", "campus.caumc.cn", "game.caumc.cn"}), "服务器优先，与网站顺序一致", Results)
+            Dim Main = GuideTabs(Panel)(1)
+            Main.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
+            Main.RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
+            Load = CaumcHomepage.CurrentLoad
             PumpUntilComplete(Load)
             Load.GetAwaiter().GetResult()
             Dim Tabs = GuideTabs(Panel)
-            Check(Tabs.Select(Function(Item) Item.Text).SequenceEqual({"主服务器指南", "模组服指南", "皮肤站指南"}) AndAlso CInt(Tabs.Single(Function(Item) Item.ColorType = MyButton.ColorState.Highlight).Tag) = 2, "三个原生指南选项卡及默认选中状态", Results)
+            Check(Tabs.Select(Function(Item) Item.Text).SequenceEqual({"服务器列表", "主服务器指南", "模组服指南", "皮肤站指南"}) AndAlso CInt(Tabs.Single(Function(Item) Item.ColorType = MyButton.ColorState.Highlight).Tag) = 2, "服务器列表与三个指南的顺序与选中状态", Results)
             Dim OriginalSources As New Dictionary(Of Integer, String) From {{2, GuideOriginalSource(Panel)}}
-            Tabs(1).RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
-            Tabs(1).RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
+            Tabs(2).RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonDownEvent})
+            Tabs(2).RaiseEvent(New MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) With {.RoutedEvent = UIElement.MouseLeftButtonUpEvent})
             Load = CaumcHomepage.CurrentLoad
             PumpUntilComplete(Load)
             Load.GetAwaiter().GetResult()
@@ -821,6 +1155,16 @@ Public Module CaumcSmoke
             PumpUntilComplete(Slow)
             Slow.GetAwaiter().GetResult()
             Check(SelectedGuide(Panel) = 6 AndAlso GuideText(Panel).Contains("article-6"), "快速切换时旧请求不会覆盖当前指南", Results)
+            Dim SameHandler As New GuideTestHandler With {.HoldMods = True}
+            Using SameHttp As New HttpClient(SameHandler)
+                Dim Refresh = CaumcHomepage.SelectGuide(Panel, 5, SameHttp)
+                PumpUntilComplete(SameHandler.HeldStarted.Task)
+                Dim CachedReader = GuideBody(Panel).Children.OfType(Of RichTextBox).Single()
+                SameHandler.ReleaseHeld.TrySetResult(True)
+                PumpUntilComplete(Refresh)
+                Refresh.GetAwaiter().GetResult()
+                Check(GuideBody(Panel).Children.OfType(Of RichTextBox).Single() Is CachedReader, "指南内容未更新时不重建阅读控件", Results)
+            End Using
             Handler.FailMods = True
             Load = CaumcHomepage.SelectGuide(Panel, 5, Http)
             PumpUntilComplete(Load)
@@ -942,7 +1286,7 @@ Public Module CaumcSmoke
     End Function
 
     Private Function GuideOriginalSource(Panel As StackPanel) As String
-        Return CStr(Panel.Children.OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions").Children.OfType(Of WrapPanel)().SelectMany(Function(Item) Item.Children.OfType(Of MyButton)()).Single(Function(Item) Item.Text = "浏览器查看原文").Tag)
+        Return CStr(GuideBody(Panel).Children.OfType(Of Grid).Single(Function(Item) Item.Name = "CaumcGuideActions").Children.OfType(Of MyButton)().Single(Function(Item) Item.Text = "浏览器查看原文").Tag)
     End Function
 
     Private Function ClickGuideLink(Panel As StackPanel, PostId As Integer) As RequestNavigateEventArgs
@@ -953,7 +1297,7 @@ Public Module CaumcSmoke
         Return Args
     End Function
 
-    Private Class GuideTestHandler
+    Friend Class GuideTestHandler
         Inherits HttpMessageHandler
         Friend HoldMods As Boolean
         Friend FailMods As Boolean
@@ -962,6 +1306,7 @@ Public Module CaumcSmoke
         Friend ReadOnly ReleaseHeld As New System.Threading.Tasks.TaskCompletionSource(Of Boolean)()
         Protected Overrides Async Function SendAsync(Request As HttpRequestMessage, CancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of HttpResponseMessage)
             Dim Id = GuideCatalog.ResolvePostId(Request.RequestUri.AbsoluteUri, ArticleClient.Source).Value
+            If Id = 8 Then Return New HttpResponseMessage(HttpStatusCode.OK) With {.Content = New StringContent(File.ReadAllText(Paths.Base & "servers.html"))}
             If Id = 5 AndAlso HoldMods Then
                 HoldMods = False
                 HeldStarted.TrySetResult(True)
@@ -992,8 +1337,27 @@ Public Module CaumcSmoke
         RunOfflineInstance(Instance, "真实 Forge 整合包", "", Results)
     End Sub
 
-    Friend Sub RunOfflineInstance(Instance As McInstance, Label As String, ExpectedLogMarker As String, Results As List(Of String))
-        McInstanceSelected = Instance
+    Friend Sub RunOfflineInstance(Instance As McInstance, Label As String, ExpectedLogMarker As String, Results As List(Of String),
+                                  Optional Direct As McLaunchOptions = Nothing)
+        Dim Listener As Net.Sockets.TcpListener = Nothing
+        If Direct Is Nothing Then
+            McInstanceSelected = Instance
+        Else
+            Listener = New Net.Sockets.TcpListener(Net.IPAddress.Loopback, 0)
+            Listener.Start()
+            Direct.ServerIp = Listener.LocalEndpoint.ToString()
+            StartTemporaryLaunch(Instance)
+        End If
+        Try
+            LaunchAndCheckWindow(Instance, Label, ExpectedLogMarker, Results, Direct, Listener)
+        Finally
+            Listener?.Stop()
+            If Direct IsNot Nothing Then EndTemporaryLaunch()
+        End Try
+    End Sub
+
+    Private Sub LaunchAndCheckWindow(Instance As McInstance, Label As String, ExpectedLogMarker As String, Results As List(Of String),
+                                     Direct As McLaunchOptions, Listener As Net.Sockets.TcpListener)
         FrmLaunchRight = New PageLaunchRight()
         Settings.Set("VersionServerLogin", 0, Instance)
         Settings.Set("VersionServerEnter", "", Instance)
@@ -1008,7 +1372,7 @@ Public Module CaumcSmoke
         Settings.Set("LaunchSkinType", 0)
         FrmLaunchLeft.RefreshPage(False, False)
         FrmLoginLegacy.ComboName.Text = "CAUMCTest"
-        If Not McLaunchStart(New McLaunchOptions With {.Instance = Instance}) Then Throw New Exception("未能发起离线启动测试")
+        If Not McLaunchStart(If(Direct, New McLaunchOptions With {.Instance = Instance})) Then Throw New Exception("未能发起离线启动测试")
         Dim Operation = System.Threading.Tasks.Task.Run(
             Sub()
                 Dim Deadline = DateTime.UtcNow.AddMinutes(12)
@@ -1022,7 +1386,17 @@ Public Module CaumcSmoke
                 McLaunchProcess.Refresh()
                 Check(Not McLaunchProcess.HasExited AndAlso McLaunchProcess.MainWindowHandle <> IntPtr.Zero, Label & "游戏窗口出现并保持运行", Results)
                 Dim Arguments = McLaunchProcess.StartInfo.Arguments
-                Check(Not Arguments.Contains("--server ") AndAlso Not Arguments.Contains("--quickPlayMultiplayer"), "离线测试没有自动连接服务器", Results)
+                If Direct Is Nothing Then
+                    Check(Not Arguments.Contains("--server ") AndAlso Not Arguments.Contains("--quickPlayMultiplayer"), "离线测试没有自动连接服务器", Results)
+                Else
+                    Check(Arguments.Contains("--quickPlayMultiplayer") AndAlso Arguments.Contains(Listener.LocalEndpoint.ToString()) AndAlso
+                          Not Arguments.Contains("campus.caumc.cn"), "直连仅指向本机回环测试端口", Results)
+                    Dim UntilConnected = DateTime.UtcNow.AddSeconds(45)
+                    While Not Listener.Pending() AndAlso DateTime.UtcNow < UntilConnected AndAlso Not McLaunchProcess.HasExited
+                        Thread.Sleep(200)
+                    End While
+                    Check(Listener.Pending(), "Minecraft 已主动连接本地测试端口", Results)
+                End If
                 Check(File.Exists(Instance.PathIndie & "logs\latest.log"), "生成真实游戏诊断日志", Results)
                 If ExpectedLogMarker <> "" Then
                     Using LogStream As New FileStream(Instance.PathIndie & "logs\latest.log", FileMode.Open, FileAccess.Read, FileShare.ReadWrite Or FileShare.Delete),

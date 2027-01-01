@@ -11,6 +11,7 @@ Public Module ModMinecraft
             Return _McFolderSelected
         End Get
         Set(Value As String)
+            If HasTemporaryLaunch Then Return
             SetMcFolder(Value)
         End Set
     End Property
@@ -172,6 +173,31 @@ Public Module ModMinecraft
 #Region "版本处理"
 
     Private _McInstanceSelected As McInstance
+    ' Temporarily provide the native launcher with a different game root. The user's
+    ' selected folder and PCL.ini are not changed, even if the process exits mid-launch.
+    Private ServerOriginal As McInstance
+    Private ServerFolder As String
+    Friend ReadOnly Property HasTemporaryLaunch As Boolean
+        Get
+            Return ServerFolder IsNot Nothing
+        End Get
+    End Property
+    Friend Sub StartTemporaryLaunch(Instance As McInstance)
+        If HasTemporaryLaunch Then Throw New InvalidOperationException("已有服务器正在启动。")
+        Dim InstanceDir As New DirectoryInfo(Instance.PathVersion)
+        Dim Game = InstanceDir.Parent.Parent.FullName & "\"
+        ServerOriginal = McInstanceSelected
+        ServerFolder = McFolderSelected
+        _McFolderSelected = Game
+        _McInstanceSelected = Instance
+    End Sub
+    Friend Sub EndTemporaryLaunch()
+        If Not HasTemporaryLaunch Then Return
+        _McFolderSelected = ServerFolder
+        _McInstanceSelected = ServerOriginal
+        ServerOriginal = Nothing
+        ServerFolder = Nothing
+    End Sub
     ''' <summary>
     ''' 当前的 Minecraft 版本。
     ''' </summary>
@@ -180,6 +206,7 @@ Public Module ModMinecraft
             Return _McInstanceSelected
         End Get
         Set(value As McInstance)
+            If HasTemporaryLaunch Then Return
             Static _McInstanceSelectedLast As Object = 0 '为 0 以保证与 Nothing 不相同，使得 UI 显示可以正常初始化
             If ReferenceEquals(_McInstanceSelectedLast, value) Then Return
             _McInstanceSelected = value '由于有可能是 Nothing，导致无法初始化，才得这样弄一圈

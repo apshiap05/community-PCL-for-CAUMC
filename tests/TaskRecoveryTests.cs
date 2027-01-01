@@ -16,12 +16,26 @@ internal static class TaskRecoveryTests {
             var running = new TaskRecord { Name = "正在下载", Progress = .4, Recipe = new() { ["type"] = "files" } };
             var canceled = new TaskRecord { Name = "主动取消", State = "canceled" };
             var completed = new TaskRecord { Name = "已完成", State = "succeeded" };
-            journal.Put(running); journal.Put(canceled); journal.Put(completed); journal.Save(); journal.Save();
+            running.Downloads.Add(new DownloadSpec { Path = "fixture", Urls = ["https://original.invalid"] });
+            journal.Put(running); journal.Put(canceled); journal.Put(completed); journal.Save();
+            var stamp = DateTime.UtcNow.AddDays(-1);
+            File.SetLastWriteTimeUtc(path, stamp); stamp = File.GetLastWriteTimeUtc(path);
+            journal.Save();
+            Check(!journal.HasChanges && File.GetLastWriteTimeUtc(path) == stamp, "任务无变化时不重写磁盘");
+            var copy = journal.Find(running.Id)!;
+            copy.Downloads[0].Urls[0] = "modified"; copy.Recipe["type"] = "modified";
+            Check(journal.Find(running.Id)!.Downloads[0].Urls[0] == "https://original.invalid" &&
+                journal.Summaries(true).Single().Recipe["type"]!.ToString() == "files" && journal.Summaries()[0].Downloads.Count == 0,
+                "任务快照隔离可变数据、只提取未完成任务摘要");
+            Check(journal.PendingPaths(completed.Id).Contains("fixture") && journal.PendingPaths(running.Id).Count == 0, "并发任务保护其他任务使用的下载文件");
             var reloaded = new TaskJournal(path);
             Check(reloaded.Find(running.Id) is { State: "interrupted", Progress: .4 }, "重建任务存储后保留进度且不自动运行");
             Check(!reloaded.Find(canceled.Id)!.NeedsAttention && !reloaded.Find(completed.Id)!.NeedsAttention, "取消与完成任务保留记录但不提示恢复");
             File.WriteAllText(path, "broken");
             Check(new TaskJournal(path).Snapshot().Count == 3, "任务文件损坏可从上次原子备份恢复");
+            var repaired = new TaskJournal(path); repaired.Save();
+            File.WriteAllText(path, "{\"version\":1,\"tasks\":{}}");
+            Check(new TaskJournal(path).Snapshot().Count == 3, "连续损坏不会覆盖上次有效备份");
             var data = Enumerable.Range(0, 524288).Select(i => (byte)(i % 251)).ToArray();
             string hash; using (var sha = SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
             var target = Path.Combine(root, "game", "fixture.bin");
@@ -30,9 +44,13 @@ internal static class TaskRecoveryTests {
             var cache = DownloadCheckpoint.Open(cacheRoot, target);
             cache.Begin(data.Length, "\"v1\"", hash);
             cache.Write(0, data, 100000);
+            cache.Write(10, data.Skip(10).ToArray(), 50000);
+            cache.Write(100000, data.Skip(100000).ToArray(), 500);
+            Check(cache.SavedBytes == 100500 && cache.NeedsFlush, "重叠缓存片段按实际覆盖字节计算");
+            cache.Write(0, data, 100000);
             cache.Write(200000, data.Skip(200000).ToArray(), 50000); cache.Flush();
             cache = DownloadCheckpoint.Open(cacheRoot, target);
-            Check(cache.SavedBytes == 150000, "分段缓存重新打开后保留非连续字节范围");
+            Check(cache.SavedBytes == 150500, "分段缓存重新打开后保留非连续字节范围");
             long requested = 0; int calls = 0;
             using var http = new HttpClient(new Handler(request => {
                 calls++;
@@ -44,7 +62,23 @@ internal static class TaskRecoveryTests {
                 response.Headers.ETag = new EntityTagHeaderValue("\"v1\""); return response;
             }));
             Check(await cache.RestoreAsync(http, spec, default), "恢复失败源后自动尝试可用备用源");
-            Check(File.ReadAllBytes(target).SequenceEqual(data) && requested == data.Length - 150000 && calls == 3, "只请求缺失范围并校验完整文件内容");
+            Check(File.ReadAllBytes(target).SequenceEqual(data) && requested == data.Length - 150500 && calls == 3, "只请求缺失范围并校验完整文件内容");
+            cache.Delete(); File.Delete(target);
+            cache.Begin(data.Length, "\"v1\"", hash);
+            cache.Write(0, new byte[3000], 3000); cache.Flush();
+            Check(!await cache.RestoreAsync(http, spec, default) && cache.SavedBytes == 0 && !File.Exists(target),
+                "断点内容校验失败时回到普通下载，不交付损坏文件");
+            cache.Begin(data.Length, "\"v1\"", hash);
+            cache.Write(0, data, 1000); cache.Flush();
+            using var mixed = new HttpClient(new Handler(request => {
+                if (request.RequestUri!.Host == "first.invalid") return new(HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
+                var from = (int)request.Headers.Range!.Ranges.Single().From!.Value;
+                var result = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(data.Skip(from).ToArray()) };
+                result.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, data.Length - 1, data.Length);
+                return result;
+            }));
+            Check(await cache.RestoreAsync(mixed, spec, default) && File.ReadAllBytes(target).SequenceEqual(data),
+                "首选来源忽略 Range 时备用源仍可续传");
             cache.Delete(); File.Delete(target);
             cache.Begin(data.Length, "\"old\"", ""); cache.Write(0, data, 2000); cache.Flush();
             spec.Hash = null;
@@ -57,6 +91,7 @@ internal static class TaskRecoveryTests {
             try { await cache.RestoreAsync(http, spec, cancel.Token); throw new Exception("取消未生效"); } catch (OperationCanceledException) { }
             Check(DownloadCheckpoint.Open(cacheRoot, target).SavedBytes == 4000 && !File.Exists(target), "取消恢复保留缓存且不生成伪完成文件");
             cache.Delete();
+            cache.Write(0, data, 500);
             Check(!Directory.GetFiles(cacheRoot).Any(), "清理只删除任务自有下载缓存");
             var source = Path.Combine(root, "old-pcl", ".minecraft");
             Directory.CreateDirectory(Path.Combine(source, "versions", "fixture"));

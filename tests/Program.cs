@@ -13,6 +13,7 @@ internal static class Program {
         response.Headers.ETag = new(etag); return response;
     }
     private static async Task Run(string fixture, string launcher) {
+        ServerTests.Run(Path.GetDirectoryName(Path.GetFullPath(fixture))!);
         await TaskRecoveryTests.Run();
         await CurseForgeAccessTests.Run();
         await LauncherUpdateTests.Run(launcher);
@@ -48,7 +49,9 @@ internal static class Program {
             Assert(request.Headers.IfNoneMatch.Any(t => t.Tag == "\"v1\""), "再次进入发送 ETag 重验证");
             return new(HttpStatusCode.NotModified);
         });
-        await client.RefreshAsync();
+        var loadedArticle = client.ReadCache();
+        var same = await client.RefreshAsync(loadedArticle, default);
+        Assert(same.SameContent(loadedArticle) && same.SameContent(client.ReadCache()), "网页未修改时复用原文与图片");
         var validCache = File.ReadAllText(cache);
         handler.Queue.Enqueue(_ => new(HttpStatusCode.ServiceUnavailable));
         try { await client.RefreshAsync(); throw new Exception("应报告网络失败"); } catch (HttpRequestException) { checks++; }
@@ -58,7 +61,10 @@ internal static class Program {
         Assert(File.ReadAllText(cache) == validCache, "解析错误不覆盖有效缓存");
         handler.Queue.Enqueue(_ => Response(Html.Replace("正文", "网站已更新"), "\"v2\""));
         var changed = await client.RefreshAsync();
+        Assert(!changed.SameContent(same), "相同文章的正文变化仍刷新");
         Assert(All(changed.Nodes).Any(n => n.Text.Contains("网站已更新")), "刷新取得更新正文");
+        File.WriteAllText(cache, Newtonsoft.Json.JsonConvert.SerializeObject(new { Source = ArticleClient.Source.AbsoluteUri, Nodes = new object?[] { null } }));
+        Assert(client.ReadCache() is null, "包含空正文节点的缓存不进入渲染");
         File.WriteAllText(cache, "{broken");
         Assert(client.ReadCache() is null, "损坏缓存可恢复");
         Console.WriteLine($"RESULT {checks} checks passed");
@@ -115,6 +121,18 @@ internal static class Program {
             if (args.Length == 4 && args[0] == "--finish-launcher-update") {
                 var installed = LauncherUpdateTransaction.CompleteInstalledUpdate(args[1], args[2]);
                 LauncherShortcuts.Update(LauncherUpdateTransaction.Read(args[1]).Target, installed, args[3]);
+                return 0;
+            }
+            if (args.Length == 1 && args[0] == "--live-servers") {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+                var html = http.GetStringAsync(ServerCatalog.Source).GetAwaiter().GetResult();
+                var servers = ServerCatalog.Read(new ArticleSnapshot { Source = ServerCatalog.Source.AbsoluteUri,
+                    Nodes = ArticleParser.Parse(html, ServerCatalog.Source) });
+                Assert(servers.Count != 0 && servers.All(s => s.CanInstall), "实时网站能生成服务器列表");
+                foreach (var server in servers) {
+                    var live = ServerStatus.QueryAsync(server.Address, CancellationToken.None).GetAwaiter().GetResult();
+                    Console.WriteLine(server.Address + (live == null ? " 状态未知" : $" {live.Online}/{live.Capacity} {live.Latency} ms"));
+                }
                 return 0;
             }
             Run(args.Length > 0 ? args[0] : "", args.Length > 1 ? args[1] : "").GetAwaiter().GetResult();

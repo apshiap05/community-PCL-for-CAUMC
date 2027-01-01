@@ -5,7 +5,7 @@ Public Class PageLoginAuth
     ''' 刷新页面显示的所有信息。
     ''' </summary>
     Public Sub Reload(KeepInput As Boolean)
-        If Not IsLoginPending Then BtnLogin.Text = If(CaumcIsCau(), "登录 CAU 皮肤站", "登录")
+        If Not IsLoginPending Then BtnLogin.Text = If(CaumcIsCau(), "登录 CAU 账号", "登录")
         '记住密码
         CheckRemember.Checked = Settings.Get(Of Boolean)("LoginRemember")
         If KeepInput AndAlso Not IsFirstLoad Then '避免第一次就以 KeepInput 的方式加载，导致文本框里没东西
@@ -50,6 +50,17 @@ Public Class PageLoginAuth
         Return IsVaild(GetLoginData())
     End Function
 
+    Private Async Sub ConfirmInput(Sender As Object, Args As KeyEventArgs) Handles TextPass.KeyDown, ComboName.KeyDown
+        If Args.Key <> Key.Enter OrElse ComboName.IsDropDownOpen OrElse FrmMain.PanMsg.Children.Count <> 0 Then Return
+        Args.Handled = True
+        If Args.IsRepeat OrElse IsLoginPending Then Return
+        If Sender Is ComboName AndAlso TextPass.Password.Length = 0 Then
+            TextPass.Focus()
+        Else
+            Await LoginAsync()
+        End If
+    End Sub
+
     Private Async Sub BtnLogin_Click(sender As Object, e As EventArgs) Handles BtnLogin.Click
         Await LoginAsync()
     End Sub
@@ -68,6 +79,11 @@ Public Class PageLoginAuth
         Dim Invalid = IsVaild(Input)
         If Invalid <> "" Then
             TextStatus.Text = Invalid
+            If Input.UserName = "" Then
+                ComboName.Focus()
+            Else
+                TextPass.Focus()
+            End If
             Return
         End If
         Dim Scope = CaumcAuthScope
@@ -76,36 +92,43 @@ Public Class PageLoginAuth
         TextPass.IsEnabled = False
         CheckRemember.IsEnabled = False
         BtnLogin.Text = "取消登录"
-        TextStatus.Text = "正在验证账号……"
+        TextStatus.Text = ""
         Try
             McLoginAuthLoader.Start(Input, IsForceRestart:=True)
-            Await System.Threading.Tasks.Task.Run(Sub() McLoginAuthLoader.WaitForExit(Input))
+            Await System.Threading.Tasks.Task.Run(Sub() McLoginAuthLoader.WaitForCompletion())
             If Scope = CaumcAuthScope AndAlso Settings.Get(Of McLoginType)("LoginType") = McLoginType.Auth AndAlso
                Settings.Get(Of String)("CacheAuthAccess") <> "" Then
                 TextStatus.Text = "登录成功。"
                 FrmLaunchLeft.RefreshPage(False, True)
             End If
         Catch ex As Exception
+            If Scope <> CaumcAuthScope Then Return
+            Dim Reason = ex.Message.TrimStart("$"c)
             If ex.IsCanceled Then
                 TextStatus.Text = "登录已取消。"
+            ElseIf Reason.ContainsIgnoreCase("Incorrect username or password") OrElse Reason.Contains("密码错误") AndAlso Not Reason.Contains(vbLf) Then
+                TextPass.Clear()
+                TextStatus.Text = "登录失败，账号或密码有误，请重新输入。"
             Else
-                TextStatus.Text = "登录失败：" & ex.Message.TrimStart("$"c)
+                TextStatus.Text = If(Reason.StartsWith("登录失败"), Reason, "登录失败：" & Reason)
             End If
         Finally
             IsLoginPending = False
             ComboName.IsEnabled = True
             TextPass.IsEnabled = True
             CheckRemember.IsEnabled = True
-            BtnLogin.Text = If(CaumcIsCau(), "登录 CAU 皮肤站", "登录")
+            BtnLogin.Text = If(CaumcIsCau(), "登录 CAU 账号", "登录")
         End Try
     End Function
 
     '保存输入信息
     Private Sub ComboName_TextChanged(sender As Object, e As TextChangedEventArgs) Handles ComboName.TextChanged
+        If Not IsLoginPending Then TextStatus.Text = ""
         If sender.Text = "" Then TextPass.Password = ""
         If AniControlEnabled = 0 Then Settings.Set("CacheAuthAccess", "")  '迫使其不进行 Validate
     End Sub
     Private Sub TextPass_PasswordChanged(sender As Object, e As RoutedEventArgs) Handles TextPass.PasswordChanged
+        If Not IsLoginPending Then TextStatus.Text = ""
         If AniControlEnabled = 0 Then Settings.Set("CacheAuthAccess", "")
     End Sub
     Private Sub ComboName_SelectionChanged(sender As MyComboBox, e As SelectionChangedEventArgs) Handles ComboName.SelectionChanged

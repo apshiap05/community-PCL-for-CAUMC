@@ -5,6 +5,9 @@
     <Reference Include="PCLCS"><HintPath>$(MSBuildProjectDirectory)\..\PCLCS\bin\PCLCS.dll</HintPath></Reference>
     <Reference Include="MeloongCore"><HintPath>$(MSBuildProjectDirectory)\..\PCLCS\bin\MeloongCore.dll</HintPath></Reference>
     <Reference Include="MeloongCore.Wpf"><HintPath>$(MSBuildProjectDirectory)\..\PCLCS\bin\MeloongCore.Wpf.dll</HintPath></Reference>
-    <Reference Include="netstandard"><HintPath>$(TargetFrameworkRootPath)\.NETFramework\v4.8\Facades\netstandard.dll</HintPath></Reference>
+    <Reference Include="netstandard">
+      <HintPath Condition="'$(TargetFrameworkRootPath)' != ''">$(TargetFrameworkRootPath)\.NETFramework\v4.8\Facades\netstandard.dll</HintPath>
+      <HintPath Condition="'$(TargetFrameworkRootPath)' == ''">$(MSBuildProgramFiles32)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\Facades\netstandard.dll</HintPath>
+    </Reference>
   </ItemGroup>
 </Project>

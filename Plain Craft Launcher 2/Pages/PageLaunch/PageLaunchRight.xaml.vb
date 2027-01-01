@@ -3,6 +3,11 @@ Imports System.Windows.Threading
 Public Class PageLaunchRight
     Implements IRefreshable, IDispatcherUnhandledException
 
+    Public Sub New()
+        InitializeComponent()
+        CaumcHomepage.SetNavigationHost(PanCustom, HomeNavigation, PanMain)
+    End Sub
+
     Private Sub Init() Handles Me.Loaded
         PanBack.ScrollToHome()
         PanLog.Visibility = ModeDebug.ToVisibility
@@ -22,6 +27,9 @@ Public Class PageLaunchRight
             CaumcHomepage.Show(PanCustom)
             Return
         End If
+        HomeNavigation.Child = Nothing
+        HomeNavigation.Visibility = Visibility.Collapsed
+        PanMain.Margin = New Thickness(25, 25, 25, 10)
         RunInThread(
         Sub()
             Try

@@ -9,6 +9,7 @@ Public Module ModLaunch
         ''' 默认值：Nothing。使用版本设置的值。
         ''' </summary>
         Public ServerIp As String = Nothing
+        Friend OnServerStarted As Action
         ''' <summary>
         ''' 将启动脚本保存到该地址，然后取消启动。这同时会改变启动时的提示等。
         ''' 默认值：Nothing。不保存。
@@ -29,7 +30,7 @@ Public Module ModLaunch
     ''' 返回是否实际开始了启动（如果没有，则一定弹出了错误提示）。
     ''' </summary>
     Public Function McLaunchStart(Optional Options As McLaunchOptions = Nothing) As Boolean
-        CurrentLaunchOptions = If(Options, New McLaunchOptions)
+        ' Keep the active launch options untouched if a second click is rejected.
         '预检查
         If Not RunInUi() Then Throw New Exception("McLaunchStart 必须在 UI 线程调用！")
         If FrmLoginAuth IsNot Nothing AndAlso FrmLoginAuth.IsLoginPending Then
@@ -40,6 +41,7 @@ Public Module ModLaunch
             Hint("已有游戏正在启动中！", HintType.Red)
             Return False
         End If
+        CurrentLaunchOptions = If(Options, New McLaunchOptions)
         '强制切换需要启动的版本
         If CurrentLaunchOptions.Instance IsNot Nothing AndAlso McInstanceSelected <> CurrentLaunchOptions.Instance Then
             McLaunchLog("在启动前切换到版本 " & CurrentLaunchOptions.Instance.Name)
@@ -95,6 +97,10 @@ Public Module ModLaunch
     Private Sub McLaunchState(Loader As LoaderTask(Of McLaunchOptions, Object))
         Select Case McLaunchLoader.State
             Case LoadState.Finished, LoadState.Failed, LoadState.Waiting, LoadState.Canceled
+                If HasTemporaryLaunch Then
+                    EndTemporaryLaunch()
+                    FrmLaunchLeft.RefreshButtonsUI()
+                End If
                 FrmLaunchLeft.PageChangeToLogin()
             Case LoadState.Loading
                 '在预检测结束后再触发动画
@@ -164,6 +170,7 @@ Public Module ModLaunch
             Select Case LaunchLoader.State
                 Case LoadState.Finished
                     Hint(McInstanceSelected.Name & " 启动成功！", HintType.Green)
+
                     '上报
                     If Not IsSavingBatch Then
                         Telemetry("Minecraft 启动成功",
@@ -862,12 +869,19 @@ LoginFinish:
                                 For Each Key In {"CacheAuthAccess", "CacheAuthClient", "CacheAuthUuid", "CacheAuthName", "CacheAuthUsername", "CacheAuthPass"}
                                     Settings.Set(Key, "")
                                 Next
-                                Dim FailedEndpoint = Data.Input.BaseUrl
-                                Dim FailedThread = Thread.CurrentThread
-                                Dim FailedLoader = Data
+                                '密码错误已使该站点的会话失效。退出登录还会取消当前请求，因而不能用它刷新界面。
+                                Dim FailedInput = Data.Input
+                                Dim FailedScope = CaumcAuthScope
+                                Dim Accounts = Settings.Get(Of String)("LoginAuthEmail").Split("¨"c)
+                                Dim Passwords = Settings.Get(Of String)("LoginAuthPass").Split("¨"c)
+                                Dim Index = Array.IndexOf(Accounts, FailedInput.UserName)
+                                If Index >= 0 AndAlso Index < Passwords.Length AndAlso Passwords(Index) = FailedInput.Password Then
+                                    Passwords(Index) = ""
+                                    Settings.Set("LoginAuthPass", String.Join("¨", Passwords))
+                                End If
                                 RunInUi(Sub()
-                                            If ReferenceEquals(FailedLoader.LastRunningThread, FailedThread) AndAlso
-                                               String.Equals(CaumcAuthRoot() & "/authserver", FailedEndpoint, StringComparison.OrdinalIgnoreCase) Then PageLoginAuthSkin.ExitLogin()
+                                            If CaumcAuthScope = FailedScope AndAlso ReferenceEquals(McLoginAuthLoader.Input, FailedInput) AndAlso
+                                               Settings.Get(Of String)("CacheAuthAccess") = "" Then FrmLaunchLeft?.RefreshPage(True, False)
                                         End Sub)
                             Case McLoginType.Nide
                                 RunInUi(AddressOf PageLoginNideSkin.ExitLogin)
@@ -2218,13 +2232,21 @@ IgnoreCustomSkin:
         Do While Watcher.State = Watcher.MinecraftState.Loading
             Thread.Sleep(100)
         Loop
-        If Watcher.State = Watcher.MinecraftState.Crashed Then
+        If Watcher.State = Watcher.MinecraftState.Crashed OrElse
+            (CurrentLaunchOptions.OnServerStarted IsNot Nothing AndAlso Watcher.State <> Watcher.MinecraftState.Running) Then
             Throw New OperationCanceledException
         End If
 
     End Sub
     Private Sub McLaunchEnd()
         McLaunchLog("开始启动结束处理")
+        ' The next step may exit the launcher immediately. Persist a successful
+        ' direct launch only after the game window has passed the startup check.
+        Try
+            CurrentLaunchOptions.OnServerStarted?.Invoke()
+        Catch ex As Exception
+            Logger.Warn(ex, "游戏已启动，但保存服务器关联失败")
+        End Try
 
         '暂停或开始音乐播放
         If Settings.Get(Of Boolean)("UiMusicStop") Then

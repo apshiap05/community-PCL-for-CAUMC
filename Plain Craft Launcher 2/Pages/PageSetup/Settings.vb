@@ -82,7 +82,7 @@ Public Class Settings
         New Setting("LoginAuthPass", "", Source:=Sources.Registry, Encrypted:=True),
         New Setting("CaumcLoginChoice", 3),
         New Setting("CaumcInitialized", False),
-        New Setting("CaumcGuideDismissed", False),
+        New Setting("CaumcGuideDismissed", True),
         New Setting("CaumcPclImportOffered", False),
         New Setting("CaumcImportedGuidePacks", "[]"),
         New Setting("CaumcIgnoredGuidePacks", "[]"),

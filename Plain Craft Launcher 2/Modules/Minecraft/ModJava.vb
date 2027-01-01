@@ -548,7 +548,8 @@ NoForcedJava:
         Dim Address As String = Target.Java("manifest")("url")
         Logger.Info($"准备下载 Java {Target.Java("version")("name")}（{Target.ComponentName}）：{Address}")
         Dim ListFileStr As String = NetRequestByLoader(DlSourceOrder({Address}, {Address.Replace("piston-meta.mojang.com", "bmclapi2.bangbang93.com")}), IsJson:=True)
-        Dim BaseDir As String = $"{JavaUtils.RuntimeDirectory}{Target.ComponentName}\"
+        Dim Install As New PCLCS.CAUMC.RuntimeInstall(JavaUtils.RuntimeDirectory, Target.ComponentName)
+        Dim BaseDir = Install.Staging
         Dim FilesToDownload As New List(Of NetFile)
         For Each File As JProperty In CType(ListFileStr.DeserializeJson(), JObject)("files")
             If CType(File.Value, JObject)("downloads")?("raw") Is Nothing Then Continue For
@@ -560,19 +561,23 @@ NoForcedJava:
             Dim Url As String = Info("url")
             FilesToDownload.Add(New NetFile(
                 DlSourceOrder({Url}, {Url.Replace("piston-data.mojang.com", "bmclapi2.bangbang93.com")}),
-                BaseDir & File.Name, Checker))
+                PCLCS.CAUMC.ServerManifest.SafeFile(BaseDir, File.Name), Checker))
         Next
         Logger.Info($"该 Java 需要下载 {FilesToDownload.Count} 个文件，目标文件夹：{BaseDir}")
 
         '构建加载器
         Dim Loader = New LoaderCombo(Of Integer)("下载 Java", {
             New LoaderDownload("下载 Java 文件", FilesToDownload) With {.ProgressWeight = 10},
+            New LoaderTask(Of Integer, Integer)("验证 Java 环境", Sub(Worker)
+                Dim Location = Install.Activate(Target.JavaVersion.Major, Worker.CreateCancellationToken())
+                Logger.Info("Java 环境已就绪：" & Location)
+            End Sub),
             New LoaderWorker("刷新 Java 列表", JavaListRefreshWorker)
         }) With {.OnStateChanged =
         Sub(RawLoader As LoaderCombo(Of Integer))
             If RawLoader.State = LoadState.Failed OrElse RawLoader.State = LoadState.Canceled Then
                 Logger.Warn($"由于 Java 下载未完成，清理未下载完成的 Java 文件夹：{BaseDir}")
-                DirectoryUtils.Delete(BaseDir)
+                Install.Cancel()
             End If
         End Sub}
         Return Loader

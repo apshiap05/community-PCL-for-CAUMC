@@ -16,12 +16,16 @@ Public Class CaumcGlassBackdrop
     Private CurrentIndex As Integer
     Private NextIndex As Integer
     Private Owner As Window
+    Private PhotoRequest As Integer
+    Private Decoding As Boolean
+    Private ReadOnly Shade As New SolidColorBrush(Color.FromArgb(25, 15, 31, 50))
+    Private ReadOnly FrameClip As New RectangleGeometry()
     Friend Shared ReadOnly FadeProperty As DependencyProperty = DependencyProperty.Register("Fade", GetType(Double), GetType(CaumcGlassBackdrop),
         New FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender))
 
     Public Sub New()
         CurrentPhoto = LoadPhoto(0)
-        AddHandler Rotation.Tick, Sub() AdvancePhoto()
+        AddHandler Rotation.Tick, AddressOf RotateAsync
         AddHandler Loaded, AddressOf AttachWindow
         AddHandler Unloaded, AddressOf DetachWindow
         AddHandler IsVisibleChanged, Sub() UpdateRotation()
@@ -39,15 +43,44 @@ Public Class CaumcGlassBackdrop
 
     Private Shared Function LoadPhoto(Index As Integer) As BitmapSource
         Using Stream = Application.GetResourceStream(New Uri(ResourceRoot & PhotoNames(Index), UriKind.Relative)).Stream
-            Dim Image As New BitmapImage()
-            Image.BeginInit()
-            Image.CacheOption = BitmapCacheOption.OnLoad
-            Image.StreamSource = Stream
-            Image.EndInit()
-            Image.Freeze()
-            Return Image
+            Return Decode(Stream)
         End Using
     End Function
+
+    Private Shared Function Decode(Stream As IO.Stream) As BitmapSource
+        Dim Image As New BitmapImage()
+        Image.BeginInit()
+        Image.CacheOption = BitmapCacheOption.OnLoad
+        Image.StreamSource = Stream
+        Image.EndInit()
+        Image.Freeze()
+        Return Image
+    End Function
+
+    Private Async Sub RotateAsync(Sender As Object, Args As EventArgs)
+        If Decoding OrElse NextPhoto IsNot Nothing OrElse Not Rotation.IsEnabled Then Return
+        Dim Request = PhotoRequest
+        Dim Index = (CurrentIndex + 1) Mod PhotoNames.Length
+        Decoding = True
+        Try
+            ' WPF resource lookup stays on the dispatcher. Only decode the compressed frame on a worker.
+            Using Encoded As New IO.MemoryStream()
+                Using Source = Application.GetResourceStream(New Uri(ResourceRoot & PhotoNames(Index), UriKind.Relative)).Stream
+                    Source.CopyTo(Encoded)
+                End Using
+                Encoded.Position = 0
+                Dim Frame = Await System.Threading.Tasks.Task.Run(Function() Decode(Encoded))
+                If Request <> PhotoRequest OrElse Not Rotation.IsEnabled OrElse NextPhoto IsNot Nothing Then Return
+                NextIndex = Index
+                NextPhoto = Frame
+                StartTransition(SystemParameters.ClientAreaAnimation)
+            End Using
+        Catch ex As Exception
+            Logger.Warn(ex, "读取下一张背景照片失败，保留当前背景")
+        Finally
+            Decoding = False
+        End Try
+    End Sub
 
     Private Sub AttachWindow(sender As Object, e As RoutedEventArgs)
         Owner = Window.GetWindow(Me)
@@ -71,6 +104,7 @@ Public Class CaumcGlassBackdrop
             Rotation.Start()
         Else
             Rotation.Stop()
+            PhotoRequest += 1
             CompleteTransition()
         End If
     End Sub
@@ -78,7 +112,12 @@ Public Class CaumcGlassBackdrop
     Friend Sub AdvancePhoto(Optional Animate As Boolean = True)
         If NextPhoto IsNot Nothing OrElse PhotoNames.Length < 2 Then Return
         NextIndex = (CurrentIndex + 1) Mod PhotoNames.Length
+        PhotoRequest += 1
         NextPhoto = LoadPhoto(NextIndex)
+        StartTransition(Animate)
+    End Sub
+
+    Private Sub StartTransition(Animate As Boolean)
         If Animate Then
             Dim Transition As New DoubleAnimation(0, 1, TimeSpan.FromSeconds(1.2)) With {.FillBehavior = FillBehavior.Stop}
             AddHandler Transition.Completed, Sub() CompleteTransition()
@@ -102,14 +141,16 @@ Public Class CaumcGlassBackdrop
     Protected Overrides Sub OnRender(Context As DrawingContext)
         MyBase.OnRender(Context)
         If ActualWidth <= 0 OrElse ActualHeight <= 0 Then Return
-        Context.PushClip(New RectangleGeometry(New Rect(0, 0, ActualWidth, ActualHeight)))
+        Dim Bounds As New Rect(0, 0, ActualWidth, ActualHeight)
+        If FrameClip.Rect <> Bounds Then FrameClip.Rect = Bounds
+        Context.PushClip(FrameClip)
         DrawPhoto(Context, CurrentPhoto)
         If NextPhoto IsNot Nothing Then
             Context.PushOpacity(Math.Max(0, Math.Min(1, CDbl(GetValue(FadeProperty)))))
             DrawPhoto(Context, NextPhoto)
             Context.Pop()
         End If
-        Context.DrawRectangle(New SolidColorBrush(Color.FromArgb(25, 15, 31, 50)), Nothing, New Rect(0, 0, ActualWidth, ActualHeight))
+        Context.DrawRectangle(Shade, Nothing, Bounds)
         Context.Pop()
     End Sub
 

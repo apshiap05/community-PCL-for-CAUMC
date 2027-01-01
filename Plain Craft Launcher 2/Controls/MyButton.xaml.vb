@@ -58,6 +58,19 @@ Public Class MyButton
             RefreshColor()
         End Set
     End Property
+    ' A light action on an existing glass surface does not need a second backdrop.
+    Public Property IsSegment As Boolean
+    Private _IsQuiet As Boolean
+    Public Property IsQuiet As Boolean
+        Get
+            Return _IsQuiet
+        End Get
+        Set(value As Boolean)
+            _IsQuiet = value
+            GlassFace.Visibility = If(value, Visibility.Collapsed, Visibility.Visible)
+            RefreshColor()
+        End Set
+    End Property
     '属性穿透
     Public Shared Shadows ReadOnly PaddingProperty As DependencyProperty = DependencyProperty.Register("Padding", GetType(Thickness), GetType(MyButton), New PropertyMetadata(New PropertyChangedCallback(
         Sub(sender As MyButton, e As DependencyPropertyChangedEventArgs) If sender IsNot Nothing Then sender.LabText.Margin = e.NewValue)))
@@ -85,13 +98,19 @@ Public Class MyButton
         Try
             If PanFore Is Nothing OrElse LabText Is Nothing Then Return
             Dim Active = IsMouseOver OrElse IsKeyboardFocusWithin
-            LabText.FontWeight = If(IsPrimary, FontWeights.SemiBold, FontWeights.Normal)
+            LabText.FontWeight = If(IsPrimary OrElse (IsQuiet AndAlso ColorType = ColorState.Highlight), FontWeights.SemiBold, FontWeights.Normal)
             Dim Fore = If(Not IsEnabled, "ColorBrushGray3", If(IsPrimary, "ColorBrushWhite",
                 If(ColorType = ColorState.Red, "ColorBrushRedDark", If(ColorType = ColorState.Highlight OrElse Active, "GlassAccentInk", "ColorBrush1"))))
             Dim Fill = If(Not IsEnabled, "GlassControlDisabled", If(IsPrimary,
                 If(Active, "GlassPrimaryHoverFill", "GlassPrimaryFill"), If(ColorType = ColorState.Red AndAlso Active,
                 "ColorBrushRedBack", If(Active, "GlassControlHover", If(ColorType = ColorState.Highlight, "GlassControlSelected", "GlassControlFill")))))
             Dim Stroke = If(IsEnabled AndAlso (Active OrElse ColorType = ColorState.Highlight OrElse IsPrimary), "GlassControlAccentStroke", "GlassControlStroke")
+            If IsQuiet Then
+                If IsEnabled AndAlso Not IsSegment AndAlso ColorType = ColorState.Normal Then Fore = "GlassAccentInk"
+                Fill = If(ColorType = ColorState.Highlight, "ColorBrushWhite",
+                    If(IsEnabled AndAlso Active, If(ColorType = ColorState.Red, "ColorBrushRedBack", "GlassControlHover"), "ColorBrushTransparent"))
+                Stroke = If(IsKeyboardFocusWithin, "GlassControlAccentStroke", "ColorBrushTransparent")
+            End If
             If IsLoaded AndAlso AniControlEnabled = 0 Then
                 Dim Duration = If(IsMouseOver, AnimationColorIn, AnimationColorOut)
                 AniStart({AaColor(LabText, TextBlock.ForegroundProperty, Fore, Duration),
@@ -106,6 +125,16 @@ Public Class MyButton
         Catch ex As Exception
             Logger.Warn(ex, "刷新按钮颜色出错")
         End Try
+    End Sub
+
+    Private Sub KeyActivate(Sender As Object, Args As KeyEventArgs) Handles Me.KeyDown
+        If Args.Handled OrElse (Args.Key <> Key.Enter AndAlso Args.Key <> Key.Space) Then Return
+        If FrmMain IsNot Nothing AndAlso FrmMain.PanMsg.Children.Count > 0 AndAlso Not IsDescendantOf(FrmMain.PanMsg) Then Return
+        Args.Handled = True
+        If Not Args.IsRepeat Then
+            RaiseEvent Click(Me, New MouseButtonEventArgs(Mouse.PrimaryDevice, Args.Timestamp, MouseButton.Left) With {.RoutedEvent = MouseLeftButtonUpEvent})
+            RaiseCustomEvent()
+        End If
     End Sub
 
     '鼠标点击判定（务必放在点击事件之后，以使得 Button_MouseUp 先于 Button_MouseLeave 执行）
